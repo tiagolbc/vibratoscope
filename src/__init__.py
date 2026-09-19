@@ -1,1 +1,0 @@
-"""VibratoScope source package."""

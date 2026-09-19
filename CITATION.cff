@@ -1,21 +1,21 @@
 cff-version: 1.2.0
-message: "If you use this software, please cite it as below."
+message: "If you use VibratoScope in research, please cite the software version you used."
 title: "VibratoScope: An Open-Source Python Toolkit for Vibrato Analysis in Singing Voice"
-version: "v1.0.0"
-date-released: 2025-04-22
+version: "2.0.2"
 authors:
   - family-names: Cruz
     given-names: Tiago Lima Bicalho
-    orcid: https://orcid.org/0000-0002-8355-5436
-repository-code: https://github.com/tiagolbc/vibratoscope
+    orcid: "https://orcid.org/0000-0002-8355-5436"
+repository-code: "https://github.com/tiagolbc/vibratoscope"
+url: "https://www.vibratoscope.com"
 license: MIT
 preferred-citation:
   type: software
   authors:
     - family-names: Cruz
       given-names: Tiago Lima Bicalho
-      orcid: https://orcid.org/0000-0002-8355-5436
+      orcid: "https://orcid.org/0000-0002-8355-5436"
   title: "VibratoScope: An Open-Source Python Toolkit for Vibrato Analysis in Singing Voice"
-  version: "v1.0.0"
-  year: 2025
-  url: https://github.com/tiagolbc/vibratoscope
+  version: "2.0.2"
+  year: 2026
+  url: "https://github.com/tiagolbc/vibratoscope"

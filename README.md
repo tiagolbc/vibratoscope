@@ -1,156 +1,129 @@
-# 🎵 VibratoScope
+# 🎵 VibratoScope 2.0.2
 
-**VibratoScope** is a Python toolkit for high-resolution analysis of vibrato in the singing voice.
+**VibratoScope** is an open-source Python environment for high-resolution analysis of vocal vibrato, designed for voice science, singing voice research, vocal pedagogy, and professional voice applications.
 
-It extracts vibrato rate, extent (in cents), jitter, shimmer, sample entropy, and other regularity metrics from sustained vowels or melodic phrases. A user-friendly GUI is included for region selection and visual feedback, and batch processing is supported for multiple recordings.
+Version **2.0.2** represents a major evolution from the original JOSS-era release. The desktop application now uses **PySide6** and includes expanded research-oriented analysis, visualization, export, and numerical validation.
 
-![VibratoScope GUI](figures/gui.png)
+> **JOSS submission snapshot:** the historical software version associated with JOSS review **openjournals/joss-reviews#10085** is preserved unchanged in the branch [`joss-submission-10085`](https://github.com/tiagolbc/vibratoscope/tree/joss-submission-10085). The `main` branch now tracks active VibratoScope development.
 
----
+## Current desktop version
 
-## 🧠 Features
+**VibratoScope 2.0.2**
 
-- GUI for region selection and interactive spectrogram navigation.
-- Batch processing of `.wav` files with automatic export of results.
-- Multiple pitch extraction methods:
-  - YIN (`librosa.pyin`)
-  - Praat autocorrelation
-  - Harmonic Product Spectrum (HPS)
-  - REAPER (Robust Epoch and Pitch Estimator)
-  - **SFEEDS** (Spectral F0 Estimation using Energy Distribution Smoothing) – adapted from the original Praat implementation
-- Bandpass filtering (default 3–9 Hz) for vibrato isolation
-- Extraction of:
-  - Vibrato rate (Hz)
-  - Vibrato extent (cents)
-  - Jitter (cycle-to-cycle frequency variability)
-  - Shimmer (amplitude variability)
-  - Sample Entropy
-  - Coefficient of Variation
-- Automatic visualization:
-  - Pitch traces
-  - Vibrato cycles
-  - Entropy and extent barplots
-- CSV export for region-based and full-file summaries
-- Cross-platform (Windows, macOS, Linux)
-
----
-
-## 🛠️ Installation
-
-Requires **Python 3.9+**
-
-```bash
-git clone https://github.com/tiagolbc/vibratoscope.git
-cd vibratoscope
-pip install -r requirements.txt
-```
-
-Some features also depend on system-level components:
-
-- **tkinter** for the GUI
-- **PortAudio** for `pyaudio`
-- audio backends required by `sounddevice`
-
-- If `pyaudio` fails to install, make sure PortAudio is available on your system.
-- REAPER support is optional. The main installation does not require `pyreaper`, but users who want to use the REAPER pitch extraction method must install `pyreaper` separately.
----
-
-## 🚀 Running VibratoScope
-
-To launch the GUI:
+Main launcher:
 
 ```bash
 python run.py
 ```
 
-All functional modules are located under the `src/` directory.
+Main graphical interface:
 
----
+```text
+gui_pyside6_fixed.py
+```
 
-## 📂 Example Dataset
+## Highlights
 
-The `examples/` folder includes synthetic vowel samples with known vibrato parameters (e.g., 6.0 Hz rate, 0.5 semitone extent).
+- Modern **PySide6** desktop interface.
+- Multiple F0/pitch extraction methods, including:
+  - Praat/Parselmouth
+  - YIN / pYIN
+  - Harmonic Product Spectrum (HPS)
+  - REAPER, when the optional `pyreaper` dependency is installed
+  - SFEEDS
+- Interactive audio, waveform, spectrogram, and ROI-based analysis.
+- Automatic vibrato-cycle analysis.
+- Rate and extent analysis with sub-sample refinement.
+- Nonlinear regularity analysis.
+- Vibrato dynamics and time-varying analysis.
+- Research-oriented profiles and exports.
+- Integrated regularity analysis / Core FM-oriented outputs.
+- Modulation-shape analysis.
+- Complexity-oriented measures.
+- Experimental source-filter AM/FM analysis.
+- CSV and graphical exports.
+- Audio recording support.
+- English and Brazilian Portuguese manuals included with the release.
 
-Each test case includes:
+## Numerical corrections and validation in 2.0.2
 
-- `.wav` file
-- `.csv` results
-- Pitch and vibrato analysis figures
+Version 2.0.2 includes corrections to timing, cycle-extrema refinement, dynamic extent, HPS alignment, spectrogram axes, modulation-shape analysis, and related calculations.
 
-These examples are used in validation and reproducibility. See `docs/paper.md` for citation.
+The reproducible numerical regression suite is located at:
 
----
+```text
+tests/validation_suite.py
+```
 
-## 🤝 Community Guidelines
+It covers eight reference checks, including:
 
-VibratoScope welcomes contributions, bug reports, feature requests, and questions from the community.
+1. exact 100 Hz resampling grid;
+2. vibrato rate and half-extent on synthetic sinusoidal contours;
+3. protection against artificial grid-related jitter;
+4. Research Profile rate and HoE behavior;
+5. Dynamic Extent invariance across vibrato rates;
+6. classification of fast sinusoidal modulation;
+7. preservation of non-sinusoidal modulation shape;
+8. HPS alignment on known harmonic signals.
 
-### Contributing to the software
+Detailed outputs are provided in:
 
-Contributions are welcome through GitHub pull requests.
+- `VALIDATION_RESULTS.csv`
+- `CORRECTIONS_AND_VALIDATION.md`
 
-Before starting a substantial change, please open an issue to describe the proposed modification and discuss whether it fits the scope of the project. This helps avoid duplicated work and ensures that new features remain consistent with VibratoScope’s goals.
+## Installation
 
-To contribute:
+Python 3.9+ is recommended.
 
-1. Fork the repository.
-2. Create a new branch for your change.
-3. Make your changes with clear and readable code.
-4. Include documentation updates when relevant.
-5. If your change affects the analysis workflow, include a minimal example or describe how the change can be tested.
-6. Submit a pull request explaining the motivation and the main changes.
+```bash
+git clone https://github.com/tiagolbc/vibratoscope.git
+cd vibratoscope
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+python run.py
+```
 
-Contributions may include bug fixes, documentation improvements, validation examples, new analysis features, improvements to the GUI, or refinements to existing pitch-tracking and vibrato-analysis routines.
+### Optional REAPER support
 
-### Reporting issues or problems
+REAPER pitch extraction uses the optional `pyreaper` package and may require additional build tools depending on the operating system.
 
-Bugs, unexpected results, installation problems, or documentation errors should be reported using GitHub Issues.
+## Manuals
 
-When opening an issue, please include as much of the following information as possible:
+The repository includes the current PySide6 manuals in English and Brazilian Portuguese:
 
-- Operating system
-- Python version
-- VibratoScope version or commit hash
-- Installation method
-- Pitch extraction method used, if relevant
-- A clear description of the problem
-- Steps needed to reproduce the issue
-- Expected behavior
-- Actual behavior
-- Error messages or screenshots, when available
-- A small example file, if possible and ethically shareable
+- `VibratoScope_Manual_EN_PySide6.pdf`
+- `VibratoScope_Manual_PTBR_PySide6.pdf`
 
-Please do not upload audio files containing identifiable or sensitive voice data unless you have permission to share them publicly.
+Editable DOCX versions are also included.
 
-### Seeking support
+## Web version
 
-For questions about installation, use, interpretation of outputs, or reproducibility, please open a GitHub Issue using a clear title.
+**VibratoScope Web Lite** is available separately at:
 
-Support requests may include questions about:
+https://www.vibratoscope.com
 
-- Installing dependencies
-- Running the GUI
-- Batch processing
-- Pitch extraction methods
-- Interpreting CSV outputs
-- Reproducing the example analyses
-- Using VibratoScope in research workflows
+The web and desktop versions are related tools but are maintained as distinct implementations.
 
-For academic use, please also consult the documentation and examples provided in this repository before opening a support request.
+## Historical JOSS submission
 
----
+The JOSS review began from an earlier generation of VibratoScope. To keep the scientific review reproducible while allowing active software development to continue, that exact repository state is preserved at:
 
-## 📖 Citation
+[`joss-submission-10085`](https://github.com/tiagolbc/vibratoscope/tree/joss-submission-10085)
 
-If you use this toolkit in research, please cite:
+JOSS review thread:
 
-**Cruz, T. L. B. (2025). VibratoScope: A Python Toolkit for High-Resolution Vibrato Analysis in Singing Voice.**  
-*Zenodo.* https://doi.org/10.5281/zenodo.15519845
+https://github.com/openjournals/joss-reviews/issues/10085
 
-Or use the “Cite this repository” button on GitHub for BibTeX.
+## Citation
 
----
+If you use VibratoScope in research, cite the software version used. The project has been archived on Zenodo and the repository contains a `CITATION.cff` file for citation export.
 
-## 📃 License
+Previous project DOI used by the repository:
 
-MIT License — see [`LICENSE`](LICENSE) for terms.
+https://doi.org/10.5281/zenodo.15519845
+
+## License
+
+MIT License. See [`LICENSE`](LICENSE).

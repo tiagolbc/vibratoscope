@@ -1,11 +1,13 @@
+PySide6
 numpy
-scipy
-librosa
-matplotlib
 pandas
+scipy
+matplotlib
+librosa
 sounddevice
 soundfile
 praat-parselmouth
-Pillow
 psutil
-pytest
+
+# Optional pitch tracker:
+# pyreaper
