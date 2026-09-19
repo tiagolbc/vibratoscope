@@ -1,0 +1,698 @@
+# core.py
+
+import numpy as np
+import pandas as pd
+from scipy.signal import find_peaks
+
+from utils import refine_extremum_parabolic, interpolate_local_quadratic
+
+########################################
+# INTERNAL HELPERS
+########################################
+
+def _as_float_array(x):
+    """
+    Convert input to a 1-D float numpy array.
+    """
+    arr = np.asarray(x, dtype=float).ravel()
+    return arr
+
+
+class _ExtremaIndexArray(np.ndarray):
+    """Integer extrema indices carrying optional sub-sample metadata.
+
+    The object behaves exactly like a normal ``numpy.ndarray`` for plotting and
+    legacy callers.  The attached refined times/values allow the existing
+    seven-value return signature of :func:`detect_vibrato_cycles` to remain
+    backward compatible while the final cycle table uses sub-sample timing.
+    """
+
+    def __new__(
+        cls,
+        indices,
+        refined_times=None,
+        refined_measure_values=None,
+        refined_raw_values=None,
+        extrema_kinds=None,
+        extent_source="raw",
+    ):
+        obj = np.asarray(indices, dtype=int).view(cls)
+        obj.refined_times = None if refined_times is None else np.asarray(refined_times, dtype=float)
+        obj.refined_measure_values = (
+            None if refined_measure_values is None else np.asarray(refined_measure_values, dtype=float)
+        )
+        obj.refined_raw_values = (
+            None if refined_raw_values is None else np.asarray(refined_raw_values, dtype=float)
+        )
+        obj.extrema_kinds = None if extrema_kinds is None else tuple(extrema_kinds)
+        obj.extent_source = str(extent_source)
+        obj.subsample_refined = refined_times is not None
+        return obj
+
+    def __array_finalize__(self, obj):
+        if obj is None:
+            return
+        self.refined_times = getattr(obj, "refined_times", None)
+        self.refined_measure_values = getattr(obj, "refined_measure_values", None)
+        self.refined_raw_values = getattr(obj, "refined_raw_values", None)
+        self.extrema_kinds = getattr(obj, "extrema_kinds", None)
+        self.extent_source = getattr(obj, "extent_source", "raw")
+        self.subsample_refined = getattr(obj, "subsample_refined", False)
+
+
+def _nan_safe_moving_average(values, window_size=3):
+    """
+    NaN-safe moving average used only to stabilize peak/trough detection.
+    """
+    values = _as_float_array(values)
+
+    if window_size is None or int(window_size) <= 1:
+        return values.copy()
+
+    window_size = int(window_size)
+    kernel = np.ones(window_size, dtype=float)
+
+    valid = np.isfinite(values)
+    filled = np.where(valid, values, 0.0)
+
+    numerator = np.convolve(filled, kernel, mode="same")
+    denominator = np.convolve(valid.astype(float), kernel, mode="same")
+
+    out = np.full_like(values, np.nan, dtype=float)
+    mask = denominator > 0
+    out[mask] = numerator[mask] / denominator[mask]
+    return out
+
+
+def _build_alternating_extrema(signal, peaks, troughs, min_cross_distance=1):
+    """
+    Merge peaks and troughs into a strictly alternating sequence.
+
+    If two consecutive extrema have the same type, keep only the more extreme one.
+    If two consecutive extrema of opposite type are too close, keep only the one
+    with the larger absolute deviation.
+    """
+    signal = _as_float_array(signal)
+
+    extrema = [(int(i), "peak") for i in peaks] + [(int(i), "trough") for i in troughs]
+    extrema.sort(key=lambda x: x[0])
+
+    if not extrema:
+        return []
+
+    cleaned = [extrema[0]]
+
+    for idx, kind in extrema[1:]:
+        prev_idx, prev_kind = cleaned[-1]
+
+        # Ignore duplicated positions
+        if idx == prev_idx:
+            continue
+
+        # Same type -> keep the more extreme one
+        if kind == prev_kind:
+            prev_val = signal[prev_idx]
+            curr_val = signal[idx]
+
+            if kind == "peak":
+                if curr_val > prev_val:
+                    cleaned[-1] = (idx, kind)
+            else:  # trough
+                if curr_val < prev_val:
+                    cleaned[-1] = (idx, kind)
+            continue
+
+        # Opposite type but too close -> keep the one with greater absolute deviation
+        if (idx - prev_idx) < int(max(1, min_cross_distance)):
+            if abs(signal[idx]) > abs(signal[prev_idx]):
+                cleaned[-1] = (idx, kind)
+            continue
+
+        cleaned.append((idx, kind))
+
+    return cleaned
+
+
+def compute_middle_pitch_line_from_extrema(
+    times_valid,
+    values,
+    all_idx,
+    window_size=5,
+    refined_times=None,
+    refined_values=None,
+):
+    """Estimate the intended pitch middle line from identified extrema.
+
+    When sub-sample extrema metadata is available, the baseline is built from
+    the refined times and values rather than from integer-grid samples.
+    """
+    times_valid = _as_float_array(times_valid)
+    values = _as_float_array(values)
+
+    if refined_times is None:
+        refined_times = getattr(all_idx, "refined_times", None)
+    if refined_values is None:
+        refined_values = getattr(all_idx, "refined_raw_values", None)
+
+    idx_array = np.asarray(all_idx, dtype=int)
+
+    if len(times_valid) == 0 or len(values) == 0:
+        return np.array([], dtype=float)
+
+    if len(idx_array) == 0:
+        mean_val = np.nanmean(values) if np.any(np.isfinite(values)) else np.nan
+        return np.full_like(values, mean_val, dtype=float)
+
+    use_refined = (
+        refined_times is not None
+        and refined_values is not None
+        and len(refined_times) == len(idx_array)
+        and len(refined_values) == len(idx_array)
+    )
+
+    if use_refined:
+        extrema_times = np.asarray(refined_times, dtype=float)
+        extrema_values = np.asarray(refined_values, dtype=float)
+    else:
+        extrema_times = times_valid[idx_array]
+        extrema_values = values[idx_array]
+
+    finite_extrema = np.isfinite(extrema_times) & np.isfinite(extrema_values)
+    if np.sum(finite_extrema) == 0:
+        mean_val = np.nanmean(values) if np.any(np.isfinite(values)) else np.nan
+        return np.full_like(values, mean_val, dtype=float)
+
+    extrema_times = extrema_times[finite_extrema]
+    extrema_values = extrema_values[finite_extrema]
+
+    order = np.argsort(extrema_times)
+    extrema_times = extrema_times[order]
+    extrema_values = extrema_values[order]
+
+    if window_size is None or int(window_size) <= 1:
+        baseline_extrema = np.full_like(extrema_values, np.nanmean(extrema_values), dtype=float)
+    else:
+        baseline_extrema = (
+            pd.Series(extrema_values)
+            .rolling(window=int(window_size), center=True, min_periods=1)
+            .mean()
+            .to_numpy(dtype=float)
+        )
+
+    if len(extrema_times) == 1:
+        return np.full_like(values, baseline_extrema[0], dtype=float)
+
+    return np.interp(
+        times_valid,
+        extrema_times,
+        baseline_extrema,
+        left=baseline_extrema[0],
+        right=baseline_extrema[-1],
+    )
+
+def compute_half_extents(times_valid, values, all_idx, extent_mode="hoe", rhe_window_size=5):
+    """Compute half-extent from successive alternating extrema.
+
+    Refined sub-sample values are used when supplied by
+    :func:`detect_vibrato_cycles`; integer-grid values remain the fallback for
+    legacy callers.
+    """
+    times_valid = _as_float_array(times_valid)
+    values = _as_float_array(values)
+
+    refined_times = getattr(all_idx, "refined_times", None)
+    refined_values = getattr(all_idx, "refined_measure_values", None)
+    idx_array = np.asarray(all_idx, dtype=int)
+
+    if len(idx_array) < 2:
+        return np.array([], dtype=float), np.full_like(values, np.nan, dtype=float)
+
+    use_refined = (
+        refined_times is not None
+        and refined_values is not None
+        and len(refined_times) == len(idx_array)
+        and len(refined_values) == len(idx_array)
+    )
+
+    if use_refined:
+        extrema_values = np.asarray(refined_values, dtype=float)
+        extrema_times = np.asarray(refined_times, dtype=float)
+    else:
+        extrema_values = values[idx_array]
+        extrema_times = times_valid[idx_array]
+
+    extent_mode = str(extent_mode).strip().lower()
+    middle_line = compute_middle_pitch_line_from_extrema(
+        times_valid,
+        values,
+        idx_array,
+        window_size=rhe_window_size,
+        refined_times=extrema_times,
+        refined_values=extrema_values,
+    )
+
+    if extent_mode == "rhe":
+        # Evaluate the intended line at the same refined extrema times.
+        valid_mid = np.isfinite(times_valid) & np.isfinite(middle_line)
+        if np.sum(valid_mid) >= 2:
+            middle_at_extrema = np.interp(
+                extrema_times,
+                times_valid[valid_mid],
+                middle_line[valid_mid],
+            )
+        else:
+            middle_at_extrema = np.full_like(extrema_values, np.nan)
+
+    extents = []
+    for i in range(len(idx_array) - 1):
+        v1 = extrema_values[i]
+        v2 = extrema_values[i + 1]
+        if not np.isfinite(v1) or not np.isfinite(v2):
+            extents.append(np.nan)
+            continue
+
+        if extent_mode == "rhe":
+            m1 = middle_at_extrema[i]
+            m2 = middle_at_extrema[i + 1]
+            if not np.isfinite(m1) or not np.isfinite(m2):
+                extents.append(np.nan)
+            else:
+                extents.append(0.5 * (abs(v1 - m1) + abs(v2 - m2)))
+        else:
+            extents.append(0.5 * abs(v2 - v1))
+
+    return np.asarray(extents, dtype=float), middle_line
+
+def detect_vibrato_cycles(
+    times,
+    cents_raw,
+    cents_filtered,
+    prominence=5,
+    distance=5,
+    smoothing_window=3,
+    extent_mode="hoe",
+    extent_source="raw",
+    rhe_window_size=5,
+    min_cross_distance=None,
+):
+    """Detect vibrato half-cycles and refine extrema to sub-sample timing.
+
+    Peak/trough selection still occurs on the filtered detection contour.  The
+    returned integer indices are retained for plotting, while a three-point
+    parabolic interpolation estimates the actual extremum time between samples.
+    Extent is measured from the requested source at those refined times.
+    """
+    times = _as_float_array(times)
+    cents_raw = _as_float_array(cents_raw)
+    cents_filtered = _as_float_array(cents_filtered)
+
+    if not (len(times) == len(cents_raw) == len(cents_filtered)):
+        raise ValueError("times, cents_raw, and cents_filtered must have the same length.")
+
+    valid = np.isfinite(times) & np.isfinite(cents_filtered)
+    t_valid = times[valid]
+    filt_valid = cents_filtered[valid]
+    raw_valid = cents_raw[valid]
+
+    empty_idx = _ExtremaIndexArray(np.array([], dtype=int))
+    if len(t_valid) < 3:
+        return (
+            np.array([], dtype=int), np.array([], dtype=int),
+            np.array([], dtype=float), np.array([], dtype=float),
+            t_valid, raw_valid, empty_idx,
+        )
+
+    raw_fallback = np.where(np.isfinite(raw_valid), raw_valid, filt_valid)
+    source = str(extent_source).strip().lower()
+    measure_signal = filt_valid.copy() if source == "filtered" else raw_fallback.copy()
+    detection_signal = _nan_safe_moving_average(filt_valid, window_size=smoothing_window)
+
+    peaks, _ = find_peaks(detection_signal, prominence=prominence, distance=distance)
+    troughs, _ = find_peaks(-detection_signal, prominence=prominence, distance=distance)
+
+    if min_cross_distance is None:
+        min_cross_distance = max(1, int(distance) // 2)
+
+    alternating_extrema = _build_alternating_extrema(
+        detection_signal, peaks, troughs, min_cross_distance=min_cross_distance
+    )
+
+    if len(alternating_extrema) < 2:
+        return (
+            np.array([], dtype=int), np.array([], dtype=int),
+            np.array([], dtype=float), np.array([], dtype=float),
+            t_valid, raw_valid, empty_idx,
+        )
+
+    integer_indices = np.asarray([idx for idx, _ in alternating_extrema], dtype=int)
+    kinds = [kind for _, kind in alternating_extrema]
+
+    refined_times = np.asarray([
+        refine_extremum_parabolic(t_valid, detection_signal, idx, kind=kind)
+        for idx, kind in alternating_extrema
+    ], dtype=float)
+
+    # Enforce strict temporal order.  A pathological local fit falls back to
+    # the original integer-grid time rather than creating a negative duration.
+    integer_times = t_valid[integer_indices]
+    for i in range(len(refined_times)):
+        if not np.isfinite(refined_times[i]):
+            refined_times[i] = integer_times[i]
+        if i > 0 and refined_times[i] <= refined_times[i - 1]:
+            refined_times[i] = integer_times[i]
+
+    refined_measure_values = np.asarray([
+        interpolate_local_quadratic(t_valid, measure_signal, idx, tr)
+        for idx, tr in zip(integer_indices, refined_times)
+    ], dtype=float)
+    refined_raw_values = np.asarray([
+        interpolate_local_quadratic(t_valid, raw_fallback, idx, tr)
+        for idx, tr in zip(integer_indices, refined_times)
+    ], dtype=float)
+
+    all_idx = _ExtremaIndexArray(
+        integer_indices,
+        refined_times=refined_times,
+        refined_measure_values=refined_measure_values,
+        refined_raw_values=refined_raw_values,
+        extrema_kinds=kinds,
+        extent_source=source,
+    )
+
+    peaks = np.asarray([idx for idx, kind in alternating_extrema if kind == "peak"], dtype=int)
+    troughs = np.asarray([idx for idx, kind in alternating_extrema if kind == "trough"], dtype=int)
+
+    cycle_times = np.diff(refined_times)
+    cycle_extents, _ = compute_half_extents(
+        t_valid, measure_signal, all_idx,
+        extent_mode=extent_mode,
+        rhe_window_size=rhe_window_size,
+    )
+
+    return (
+        peaks, troughs,
+        np.asarray(cycle_times, dtype=float),
+        np.asarray(cycle_extents, dtype=float),
+        t_valid, raw_valid, all_idx,
+    )
+
+def compute_cycle_parameters(
+    times_valid,
+    raw_values,
+    extents,
+    all_idx,
+    extent_mode="hoe",
+    rhe_window_size=5,
+    ref_hz=440.0,
+):
+    """Convert half-cycle arrays into detailed per-half-cycle dictionaries.
+
+    Sub-sample extrema times and values attached by
+    :func:`detect_vibrato_cycles` are propagated here, preventing the final GUI
+    and CSV pipeline from reverting to integer-grid durations.
+    """
+    times_valid = _as_float_array(times_valid)
+    raw_values = _as_float_array(raw_values)
+    extents = _as_float_array(extents)
+
+    refined_times = getattr(all_idx, "refined_times", None)
+    refined_raw_values = getattr(all_idx, "refined_raw_values", None)
+    idx_array = np.asarray(all_idx, dtype=int)
+
+    cycle_params = []
+    if len(extents) == 0 or len(idx_array) < 2:
+        return cycle_params
+
+    use_refined = (
+        refined_times is not None
+        and refined_raw_values is not None
+        and len(refined_times) == len(idx_array)
+        and len(refined_raw_values) == len(idx_array)
+    )
+    if use_refined:
+        extrema_times = np.asarray(refined_times, dtype=float)
+        extrema_raw = np.asarray(refined_raw_values, dtype=float)
+    else:
+        extrema_times = times_valid[idx_array]
+        extrema_raw = raw_values[idx_array]
+
+    extent_mode = str(extent_mode).strip().lower()
+    middle_line = compute_middle_pitch_line_from_extrema(
+        times_valid,
+        raw_values,
+        idx_array,
+        window_size=rhe_window_size,
+        refined_times=extrema_times,
+        refined_values=extrema_raw,
+    )
+    valid_mid = np.isfinite(times_valid) & np.isfinite(middle_line)
+    if np.sum(valid_mid) >= 2:
+        middle_at_extrema = np.interp(
+            extrema_times, times_valid[valid_mid], middle_line[valid_mid]
+        )
+    else:
+        middle_at_extrema = np.full_like(extrema_times, np.nan)
+
+    for i in range(min(len(extents), len(idx_array) - 1)):
+        idx1 = int(idx_array[i])
+        idx2 = int(idx_array[i + 1])
+        t1 = float(extrema_times[i])
+        t2 = float(extrema_times[i + 1])
+        cycle_time = t2 - t1
+        center_time_s = 0.5 * (t1 + t2)
+
+        v1 = float(extrema_raw[i])
+        v2 = float(extrema_raw[i + 1])
+        full_extent = abs(v2 - v1) if np.isfinite(v1) and np.isfinite(v2) else np.nan
+
+        if extent_mode == "rhe":
+            center_cents = np.nanmean([middle_at_extrema[i], middle_at_extrema[i + 1]])
+        else:
+            center_cents = np.nanmean([v1, v2])
+
+        center_pitch = np.nan
+        if np.isfinite(center_cents):
+            center_pitch = ref_hz * (2.0 ** (center_cents / 1200.0))
+
+        vibrato_rate = 1.0 / (2.0 * cycle_time) if np.isfinite(cycle_time) and cycle_time > 0 else np.nan
+        rfc_cents_per_s = (
+            (2.0 * extents[i]) / cycle_time
+            if np.isfinite(cycle_time) and cycle_time > 0 and np.isfinite(extents[i])
+            else np.nan
+        )
+
+        cycle_params.append({
+            "center_time_s": center_time_s,
+            "cycle_time": cycle_time,
+            "half_extent_cents": extents[i],
+            "full_extent_cents": full_extent,
+            "center_cents": center_cents,
+            "center_pitch": center_pitch,
+            "vibrato_rate_hz": vibrato_rate,
+            "rfc_cents_per_s": rfc_cents_per_s,
+            "extent_mode": extent_mode.upper(),
+            "extrema_idx_1": idx1,
+            "extrema_idx_2": idx2,
+            "extrema_time_1_s": t1,
+            "extrema_time_2_s": t2,
+            "subsample_refined": bool(use_refined),
+        })
+
+    return cycle_params
+
+def filter_vibrato_cycles(
+    cycle_params,
+    min_half_extent=10.0,
+    max_half_extent=300.0,
+    min_rate_hz=2.0,
+    max_rate_hz=15.0
+):
+    """
+    Keep only plausible vibrato half-cycles.
+
+    The original thresholds on half-extent are preserved, and a gentle rate range
+    is added to reject clearly implausible events.
+    """
+    filtered = []
+
+    for cp in cycle_params:
+        he = cp.get("half_extent_cents", np.nan)
+        rate = cp.get("vibrato_rate_hz", np.nan)
+
+        if not np.isfinite(he):
+            continue
+        if he < min_half_extent or he > max_half_extent:
+            continue
+
+        if np.isfinite(rate):
+            if rate < min_rate_hz or rate > max_rate_hz:
+                continue
+
+        filtered.append(cp)
+
+    return filtered
+
+
+def compute_jitter_metrics(periods):
+    """
+    Classic perturbation descriptors kept for compatibility.
+
+    Note:
+        In VibratoScope 2.0 these should be interpreted as descriptors of cycle-time
+        perturbation, not as the main vibrato metrics.
+    """
+    periods = _as_float_array(periods)
+    periods = periods[np.isfinite(periods) & (periods > 0)]
+
+    N = len(periods)
+    if N < 2:
+        return {
+            "jitter_local_percent": np.nan,
+            "jitter_local_abs_ms": np.nan,
+            "jitter_rap_percent": np.nan,
+            "jitter_ppq5_percent": np.nan,
+            "jitter_ddp_percent": np.nan
+        }
+
+    mean_period = np.nanmean(periods)
+    if not np.isfinite(mean_period) or mean_period <= 0:
+        return {
+            "jitter_local_percent": np.nan,
+            "jitter_local_abs_ms": np.nan,
+            "jitter_rap_percent": np.nan,
+            "jitter_ppq5_percent": np.nan,
+            "jitter_ddp_percent": np.nan
+        }
+
+    diffs = np.abs(np.diff(periods))
+    jitter_local_percent = np.nanmean(diffs) / mean_period * 100.0
+    jitter_local_abs_ms = np.nanmean(diffs) * 1000.0
+
+    if N < 3:
+        jitter_rap_percent = np.nan
+        jitter_ddp_percent = np.nan
+    else:
+        rap_diffs = []
+        ddp_diffs = []
+
+        for i in range(1, N - 1):
+            avg_three = np.nanmean(periods[i - 1:i + 2])
+            rap_diffs.append(abs(periods[i] - avg_three))
+
+            diff1 = periods[i] - periods[i - 1]
+            diff2 = periods[i + 1] - periods[i]
+            ddp_diffs.append(abs(diff1 - diff2))
+
+        jitter_rap_percent = np.nanmean(rap_diffs) / mean_period * 100.0
+        jitter_ddp_percent = np.nanmean(ddp_diffs) / mean_period * 100.0
+
+    if N < 5:
+        jitter_ppq5_percent = np.nan
+    else:
+        ppq5_diffs = []
+        for i in range(2, N - 2):
+            avg_five = np.nanmean(periods[i - 2:i + 3])
+            ppq5_diffs.append(abs(periods[i] - avg_five))
+        jitter_ppq5_percent = np.nanmean(ppq5_diffs) / mean_period * 100.0
+
+    return {
+        "jitter_local_percent": jitter_local_percent,
+        "jitter_local_abs_ms": jitter_local_abs_ms,
+        "jitter_rap_percent": jitter_rap_percent,
+        "jitter_ppq5_percent": jitter_ppq5_percent,
+        "jitter_ddp_percent": jitter_ddp_percent
+    }
+
+
+def compute_cv(cycle_times, cycle_extents):
+    """
+    Compute coefficient of variation for vibrato rate and half-extent.
+    """
+    cycle_times = _as_float_array(cycle_times)
+    cycle_extents = _as_float_array(cycle_extents)
+
+    valid_times = np.isfinite(cycle_times) & (cycle_times > 0)
+    valid_extents = np.isfinite(cycle_extents) & (cycle_extents > 0)
+
+    if np.sum(valid_times) < 2 or np.sum(valid_extents) < 2:
+        return np.nan, np.nan
+
+    vibrato_rates = 1.0 / (2.0 * cycle_times[valid_times])
+
+    mean_rate = np.nanmean(vibrato_rates)
+    mean_extent = np.nanmean(cycle_extents[valid_extents])
+
+    cv_rate = np.nan
+    cv_extent = np.nan
+
+    if np.isfinite(mean_rate) and mean_rate != 0:
+        cv_rate = (np.nanstd(vibrato_rates, ddof=1) / mean_rate) * 100.0
+
+    if np.isfinite(mean_extent) and mean_extent != 0:
+        cv_extent = (np.nanstd(cycle_extents[valid_extents], ddof=1) / mean_extent) * 100.0
+
+    return cv_rate, cv_extent
+
+
+def analyze_vibrato(cycle_times, cycle_extents):
+    """
+    Global descriptive statistics for a vibrato segment.
+    """
+    cycle_times = _as_float_array(cycle_times)
+    cycle_extents = _as_float_array(cycle_extents)
+
+    valid = np.isfinite(cycle_times) & (cycle_times > 0) & np.isfinite(cycle_extents)
+    cycle_times = cycle_times[valid]
+    cycle_extents = cycle_extents[valid]
+
+    if len(cycle_times) == 0 or len(cycle_extents) == 0:
+        return {
+            "mean_rate": np.nan,
+            "stdev_rate": np.nan,
+            "median_rate": np.nan,
+            "mean_extent": np.nan,
+            "stdev_extent": np.nan,
+            "median_extent": np.nan,
+            "jitter": np.nan,
+            "mean_rfc": np.nan,
+            "stdev_rfc": np.nan,
+            "median_rfc": np.nan
+        }
+
+    vibrato_rates = 1.0 / (2.0 * cycle_times)
+    rfc = (2.0 * cycle_extents) / cycle_times
+
+    mean_cycle_time = np.nanmean(cycle_times)
+    jitter = np.nan
+    if np.isfinite(mean_cycle_time) and mean_cycle_time != 0:
+        jitter = np.nanstd(cycle_times) / mean_cycle_time
+
+    return {
+        "mean_rate": np.nanmean(vibrato_rates),
+        "stdev_rate": np.nanstd(vibrato_rates),
+        "median_rate": np.nanmedian(vibrato_rates),
+        "mean_extent": np.nanmean(cycle_extents),
+        "stdev_extent": np.nanstd(cycle_extents),
+        "median_extent": np.nanmedian(cycle_extents),
+        "jitter": jitter,
+        "mean_rfc": np.nanmean(rfc),
+        "stdev_rfc": np.nanstd(rfc),
+        "median_rfc": np.nanmedian(rfc)
+    }
+
+
+def create_vibrato_dataframe(cycle_params):
+    """
+    Create a pandas DataFrame from the list of per-cycle dictionaries.
+    """
+    return pd.DataFrame(cycle_params)
+
+
+def smooth_vibrato_parameters(df, window_size=3):
+    """
+    Smooth numeric vibrato parameters with a centered rolling window.
+    """
+    df_numeric = df.select_dtypes(include=[np.number])
+    if df_numeric.empty:
+        return df_numeric
+    return df_numeric.rolling(window=int(window_size), center=True, min_periods=1).agg(["mean", "std"])

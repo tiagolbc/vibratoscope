@@ -1,21 +1,68 @@
-# run.py
+from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
-current_dir = Path(__file__).parent
-src_dir = current_dir / "src"
-sys.path.insert(0, str(src_dir))
+from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QIcon
 
-import tkinter as tk
-from gui import VibratoGUI
-from splash import show_splash
+from gui_pyside6_fixed import VibratoGUI
+from splash import show_splash, choose_app_mode
+
+
+APP_ID = "VibratoScope.2.0.2"
+APP_ICON_NAME = "logo.ico"
+
+
+def resource_path(relative_path: str) -> str:
+    """
+    Return a path that works both in development and in a PyInstaller bundle.
+    """
+    try:
+        base_path = Path(sys._MEIPASS)  # type: ignore[attr-defined]
+    except Exception:
+        base_path = Path(__file__).resolve().parent
+
+    return str(base_path / relative_path)
+
+
+def set_windows_app_user_model_id() -> None:
+    """
+    Helps Windows display the correct icon in the taskbar.
+    """
+    if os.name != "nt":
+        return
+
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except Exception:
+        pass
+
 
 def main():
-    root = tk.Tk()
-    show_splash(root)
-    app = VibratoGUI(root)
-    root.mainloop()
+    set_windows_app_user_model_id()
+
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    icon_path = resource_path(APP_ICON_NAME)
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
+
+    show_splash()
+
+    app_mode = choose_app_mode()
+
+    win = VibratoGUI(app_mode=app_mode)
+
+    if os.path.exists(icon_path):
+        win.setWindowIcon(QIcon(icon_path))
+
+    win.show()
+
+    return app.exec()
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
