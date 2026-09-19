@@ -6,6 +6,11 @@ Version **2.0.2** represents a major evolution from the original JOSS-era releas
 
 > **JOSS submission snapshot:** the historical software version associated with JOSS review **openjournals/joss-reviews#10085** is preserved unchanged in the branch [`joss-submission-10085`](https://github.com/tiagolbc/vibratoscope/tree/joss-submission-10085). The `main` branch now tracks active VibratoScope development.
 
+
+## GUI preview
+
+![VibratoScope 2.0.2 GUI](docs/images/gui_v2_0_2.png)
+
 ## Current desktop version
 
 **VibratoScope 2.0.2**
