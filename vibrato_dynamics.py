@@ -2041,10 +2041,20 @@ def _compute_stability_index(
     Higher values mean the vibrato is more stable in its steady state and less
     fragmented over the excerpt.
     """
-    cv_rate_term = 1.0 - np.clip(stable_cv_rate_percent / 20.0, 0.0, 1.0) if np.isfinite(stable_cv_rate_percent) else 0.0
-    cv_extent_term = 1.0 - np.clip(stable_cv_extent_percent / 35.0, 0.0, 1.0) if np.isfinite(stable_cv_extent_percent) else 0.0
-    frag_term = 1.0 - np.clip(fragmentation_index / 100.0, 0.0, 1.0) if np.isfinite(fragmentation_index) else 0.0
-    return float(np.clip((0.40 * cv_rate_term + 0.35 * cv_extent_term + 0.25 * frag_term) * 100.0, 0.0, 100.0))
+    # VibratoScope 2.1.0: a missing term is omitted and the remaining weights
+    # are renormalized, as in the integrated layer.  It previously counted as
+    # the worst possible value (0).
+    terms = [
+        (1.0 - np.clip(stable_cv_rate_percent / 20.0, 0.0, 1.0), 0.40, stable_cv_rate_percent),
+        (1.0 - np.clip(stable_cv_extent_percent / 35.0, 0.0, 1.0), 0.35, stable_cv_extent_percent),
+        (1.0 - np.clip(fragmentation_index / 100.0, 0.0, 1.0), 0.25, fragmentation_index),
+    ]
+    used = [(value, weight) for value, weight, source in terms if np.isfinite(source)]
+    if not used:
+        return np.nan
+    total_weight = sum(weight for _, weight in used)
+    score = sum(value * weight for value, weight in used) / total_weight
+    return float(np.clip(score * 100.0, 0.0, 100.0))
 
 
 def _compute_drift_rate(times_uniform: np.ndarray, reference_pitch_hz: np.ndarray) -> float:

@@ -99,6 +99,7 @@ from core import (
     create_vibrato_dataframe,
     smooth_vibrato_parameters,
     compute_jitter_metrics,
+    exclude_edge_half_cycles,
 )
 from audio_recorder import AudioRecorder
 
@@ -829,7 +830,8 @@ ANALYSIS_OPTION_HELP = {
         "• filtered: extent is measured from the band-pass filtered contour\n\n"
         "What changes:\n"
         "Raw usually preserves amplitude better.\n"
-        "Filtered may produce cleaner vibrato cycles, but can reduce measured extent in some cases."
+        "Filtered is attenuated near the band-pass cutoffs: with the default 3-9 Hz band, "
+        "extent is about 10% low at 8 Hz and about 50% low at 9 Hz. Use raw for research measurements."
     ),
     "peak_prominence": (
         "Peak prominence\n\n"
@@ -3977,7 +3979,13 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         method = self.pitch_method.get().strip().lower()
         if method == "praat":
             try:
-                if self.user_mode:
+                # VibratoScope 2.1.0: the adaptive two-pass floor is used in
+                # both modes.  With the fixed 50 Hz floor, Praat's longer
+                # analysis window smoothed the vibrato and underestimated
+                # half-extent by 4-6% on synthetic voices (adaptive: about 1%).
+                # A fixed floor remains available through the analysis option
+                # ``praat_fixed_floor`` for replication of earlier results.
+                if not bool(self.analysis_options.get("praat_fixed_floor", False)):
                     times, pitch_hz, praat_info = extract_pitch_with_praat_adaptive(
                         file_path,
                         fmin=fmin,
@@ -6283,9 +6291,14 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         plt.close(fig)
         return save_path
 
-    def _run_cycle_detection(self, t_region, cents_region, options, no_filter=False):
+    def _run_cycle_detection(self, t_region, cents_region, options, no_filter=False, precomputed_filtered=None):
         if no_filter:
             cents_processed = np.asarray(cents_region, dtype=float)
+        elif precomputed_filtered is not None and len(precomputed_filtered) == len(cents_region):
+            # VibratoScope 2.1.0: the band-pass is applied once to the whole
+            # contour and the ROI is sliced afterwards, so ROI boundaries that
+            # fall inside a voiced segment carry no filter transients.
+            cents_processed = np.asarray(precomputed_filtered, dtype=float)
         else:
             cents_processed = preprocess_vibrato_contour(
                 cents_region,
@@ -8991,6 +9004,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         all_cycle_params = []
         all_cycle_params_nofilter = []
         region_list = []
+        self.edge_guard_excluded_half_cycles = 0
         for reg_idx, (t_start, t_end) in enumerate(selected_regions):
             mask = (t_uniform >= t_start) & (t_uniform <= t_end)
             t_region = t_uniform[mask]
@@ -8999,7 +9013,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 continue
             region_pitch_mask = (times >= t_start) & (times <= t_end)
             region_pitch = pitch_hz[region_pitch_mask] if np.any(region_pitch_mask) else np.array([])
-            cents_filtered_region, peaks, troughs, _, half_cycle_extents, t_valid, raw_valid, all_idx = self._run_cycle_detection(t_region, cents_region, analysis_options, no_filter=False)
+            cents_filtered_region, peaks, troughs, _, half_cycle_extents, t_valid, raw_valid, all_idx = self._run_cycle_detection(t_region, cents_region, analysis_options, no_filter=False, precomputed_filtered=filtered_global[mask])
             region_peak_path = os.path.join(save_dir, f"{base_name}_analysis_peaks_troughs_region_{reg_idx + 1}.png")
             if diagnostic_figures and len(t_valid) > 0:
                 generated_files.append(
@@ -9015,6 +9029,8 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             if len(all_idx) >= 2:
                 cycle_params = compute_cycle_parameters(t_valid, raw_valid, half_cycle_extents, all_idx, extent_mode=analysis_options["extent_mode"], rhe_window_size=analysis_options["rhe_window_size"])
                 filtered_params = filter_vibrato_cycles(cycle_params, min_half_extent=analysis_options["min_half_extent"], max_half_extent=analysis_options["max_half_extent"], min_rate_hz=analysis_options["min_rate_hz"], max_rate_hz=analysis_options["max_rate_hz"])
+                filtered_params, n_edge = exclude_edge_half_cycles(filtered_params, t_uniform, cents_uniform, guard_periods=float(analysis_options.get("edge_guard_periods", 1.0)))
+                self.edge_guard_excluded_half_cycles += int(n_edge)
             else:
                 filtered_params = []
             if filtered_params:
@@ -9073,6 +9089,16 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                     cents_adjusted = cents_h_centered
                     t_uniform_h, cents_uniform_h = resample_to_uniform_time(t_h, cents_adjusted, new_sr=100, method=analysis_options["resample_method"])
                     if t_uniform_h is not None and cents_uniform_h is not None:
+                        filtered_global_h = preprocess_vibrato_contour(
+                            cents_uniform_h,
+                            fs=100,
+                            lowcut=analysis_options["bandpass_lowcut"],
+                            highcut=analysis_options["bandpass_highcut"],
+                            order=analysis_options["bandpass_order"],
+                            median_kernel_size=analysis_options["median_kernel_size"],
+                            preserve_nans=True,
+                        )
+                        self.edge_guard_excluded_half_cycles = 0
                         pitch_times_source = t_h.copy()
                         pitch_values_source = harmonic_pitch / max(int(harmonic_num), 1)
                         all_cycle_params = []
@@ -9086,13 +9112,15 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                                 continue
                             region_pitch_mask = (t_h >= t_start) & (t_h <= t_end)
                             region_pitch = (harmonic_pitch[region_pitch_mask] / max(int(harmonic_num), 1)) if np.any(region_pitch_mask) else np.array([])
-                            cents_filtered_region, peaks, troughs, _, half_cycle_extents, t_valid, raw_valid, all_idx = self._run_cycle_detection(t_region, cents_region, analysis_options, no_filter=False)
+                            cents_filtered_region, peaks, troughs, _, half_cycle_extents, t_valid, raw_valid, all_idx = self._run_cycle_detection(t_region, cents_region, analysis_options, no_filter=False, precomputed_filtered=filtered_global_h[mask])
                             region_peak_path = os.path.join(save_dir, f"{base_name}_analysis_peaks_troughs_harmonic_region_{reg_idx + 1}.png")
                             if generate_figures and len(t_valid) > 0:
                                 generated_files.append(plot_peaks_troughs(t_valid, cents_filtered_region[np.isfinite(cents_filtered_region)], peaks, troughs, save_path=region_peak_path))
                             if len(all_idx) >= 2:
                                 cycle_params = compute_cycle_parameters(t_valid, raw_valid, half_cycle_extents, all_idx, extent_mode=analysis_options["extent_mode"], rhe_window_size=analysis_options["rhe_window_size"])
                                 filtered_params = filter_vibrato_cycles(cycle_params, min_half_extent=analysis_options["min_half_extent"], max_half_extent=analysis_options["max_half_extent"], min_rate_hz=analysis_options["min_rate_hz"], max_rate_hz=analysis_options["max_rate_hz"])
+                                filtered_params, n_edge = exclude_edge_half_cycles(filtered_params, t_uniform_h, cents_uniform_h, guard_periods=float(analysis_options.get("edge_guard_periods", 1.0)))
+                                self.edge_guard_excluded_half_cycles += int(n_edge)
                             else:
                                 filtered_params = []
                             if filtered_params:
@@ -9244,6 +9272,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "stdev_rfc_smooth": global_stats_smooth.get("stdev_rfc", np.nan),
             "median_rfc_smooth": global_stats_smooth.get("median_rfc", np.nan),
             "Global_Jitter": global_stats.get("jitter", np.nan),
+            "EdgeGuard_Excluded_HalfCycles": int(getattr(self, "edge_guard_excluded_half_cycles", 0)),
             "Global_CV_Rate_%": cv_rate,
             "Global_CV_Extent_%": cv_extent,
             "mean_pitch_hz": mean_pitch,
