@@ -46,9 +46,13 @@ def main():
 
     app = QApplication.instance() or QApplication(sys.argv)
 
-    icon_path = resource_path(APP_ICON_NAME)
-    if os.path.exists(icon_path):
-        app.setWindowIcon(QIcon(icon_path))
+    app_icon = QIcon()
+    for name in ("logo.png", APP_ICON_NAME):
+        path = resource_path(name)
+        if os.path.exists(path):
+            app_icon.addFile(path)
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
 
     show_splash()
 
@@ -56,8 +60,8 @@ def main():
 
     win = VibratoGUI(app_mode=app_mode)
 
-    if os.path.exists(icon_path):
-        win.setWindowIcon(QIcon(icon_path))
+    if not app_icon.isNull():
+        win.setWindowIcon(app_icon)
 
     win.show()
 
