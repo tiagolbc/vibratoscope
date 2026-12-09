@@ -6,7 +6,7 @@ Create this deposit as a **new version** of record 10.5281/zenodo.23670255 (conc
 
 ## Files to upload
 
-- `VibratoScope_2.1.0_source.zip`: the complete source of tag v2.1.0, from main commit b898d2e. The SHA-256 is in `SHA256SUMS.txt`.
+- `VibratoScope_2.1.0_source.zip`: the complete source of tag v2.1.0, from main commit b4a25a3. The SHA-256 is in `SHA256SUMS.txt`.
 - Optional: `VibratoScope_2.1.0_Setup.exe` (Windows) and the two macOS DMGs attached to GitHub release v2.1.0.
 
 ## Metadata
@@ -27,7 +27,7 @@ Create this deposit as a **new version** of record 10.5281/zenodo.23670255 (conc
 
 VibratoScope 2.1.0 (9 December 2026)
 
-Base and scope. This release follows VibratoScope 2.0.3 (DOI 10.5281/zenodo.23670255). It contains the corrections that resulted from a scientific audit of the desktop analysis modules and the port of the cycle model of VibratoScope Web 0.9.9, developed with Peter Pabon. Every analytic change is listed in CORRECTIONS_2_1_0.md (entries C1 to C23). Each entry gives the affected module, the problem with test values, the change, the result, and the option that restores the earlier behaviour.
+Base and scope. This release follows VibratoScope 2.0.3 (DOI 10.5281/zenodo.23670255). It contains the corrections that resulted from a scientific audit of the desktop analysis modules and the port of the cycle model of VibratoScope Web 0.9.9, developed with Peter Pabon. Every analytic change is listed in CORRECTIONS_2_1_0.md (entries C1 to C24). Each entry gives the affected module, the problem with test values, the change, the result, and the option that restores the earlier behaviour.
 
 Main changes.
 
@@ -50,7 +50,7 @@ Main changes.
 
 Values from 2.0.x and 2.1.0 are not interchangeable for the half-extent of asymmetric vibrato, rate variability, jitter, rHE and Core FM.
 
-Validation. Two regression suites (tests/validation_suite.py, 8 checks; tests/validation_audit_2_1.py, 19 checks) use synthetic signals with known rate, extent and shape, and all checks pass. Builds for Windows and for macOS (Apple Silicon and Intel) run both suites and a headless self-test of the packaged application, which tracks a synthetic 5.5 Hz, 50-cent vibrato tone with Praat. Validation on real voices with reference values remains to be done. Core FM is an exploratory composite index without perceptual validation.
+Validation. Two regression suites (tests/validation_suite.py, 8 checks; tests/validation_audit_2_1.py, 20 checks) use synthetic signals with known rate, extent and shape, and all checks pass. Builds for Windows and for macOS (Apple Silicon and Intel) run both suites and a headless self-test of the packaged application, which tracks a synthetic 5.5 Hz, 50-cent vibrato tone with Praat. Validation on real voices with reference values remains to be done. Core FM is an exploratory composite index without perceptual validation.
 
 Known limitations:
 - SFEEDS extent is biased by -12 % to -19 % (0.1 s frame).

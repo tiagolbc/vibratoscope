@@ -2,7 +2,7 @@
 
 Author: Tiago Lima Bicalho Cruz
 
-VibratoScope 2.1.0 is a research release. A scientific audit of 2.0.2 led to measurement corrections, to the port of the cycle model of VibratoScope Web 0.9.9 (developed with Peter Pabon), to a corrected Core FM definition, and to an extended validation suite. Every analytic change is listed with its evidence in `CORRECTIONS_2_1_0.md` (entries C1 to C23).
+VibratoScope 2.1.0 is a research release. A scientific audit of 2.0.2 led to measurement corrections, to the port of the cycle model of VibratoScope Web 0.9.9 (developed with Peter Pabon), to a corrected Core FM definition, and to an extended validation suite. Every analytic change is listed with its evidence in `CORRECTIONS_2_1_0.md` (entries C1 to C24).
 
 ## Main changes
 
@@ -24,11 +24,12 @@ Values from 2.0.x and 2.1.0 are not interchangeable for the half-extent of asymm
 ## Packaging
 
 - The splash screen, window header and window icon now load the VibratoScope logo from the application bundle, so they appear in the installed program.
+- In Research Mode, source-filter AM/FM, the Research Profile and modulation shape stay enabled when the Analysis Options dialog is reopened before an analysis (C24).
 
 ## Validation
 
 - `tests/validation_suite.py`: 8 checks.
-- `tests/validation_audit_2_1.py`: 19 checks.
+- `tests/validation_audit_2_1.py`: 20 checks.
 
 Both suites use synthetic signals with known rate, extent and shape. Every build runs both suites. It then runs a headless self-test of the packaged application, which tracks a synthetic 5.5 Hz, 50-cent vibrato tone with Praat.
 
