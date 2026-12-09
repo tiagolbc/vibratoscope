@@ -24,7 +24,9 @@ import utils  # noqa: E402
 import pitch  # noqa: E402
 import vibrato_integrated_regularity as vir  # noqa: E402
 from f0_noise_floor import tracker_noise_floor  # noqa: E402
+from web_corefm import compute_web_corefm  # noqa: E402
 from cycle_model import (  # noqa: E402
+    shape_codebook,
     full_cycle_measurements,
     half_cycles_from_params,
     summarize_full_cycles,
@@ -191,6 +193,34 @@ def test_noise_floor_estimator():
     _check(float(np.mean(est)), 1.8, 2.2, "noise floor SD")
 
 
+def _full_cycles(t, c):
+    params, _, _ = _pipeline(t, c)
+    tu, cu = utils.resample_to_uniform_time(t, c, new_sr=int(FS), method="linear")
+    return tu, cu, full_cycle_measurements(half_cycles_from_params(params), tu, cu)
+
+
+def test_shape_codebook():
+    """A fixed asymmetric shape is one shape; strictly alternating shapes are two, in order."""
+    tu, cu, full = _full_cycles(*_contour(shape="rise", rise=0.25))
+    assert shape_codebook(tu, cu, full)["Shape_Codebook_Pattern"] == "single repeated shape"
+    t = np.arange(0, 3, 1 / 200)
+    ph = 5.5 * t
+    r = np.where(np.floor(ph).astype(int) % 2 == 0, 0.3, 0.7)
+    u = ph % 1
+    c = 50 * np.where(u < 1 - r, 1 - 2 * u / (1 - r), -1 + 2 * (u - (1 - r)) / r)
+    tu, cu, full = _full_cycles(t, c)
+    assert shape_codebook(tu, cu, full)["Shape_Codebook_Pattern"] == "two shapes, predictable order"
+
+
+def test_web_corefm_asymmetric():
+    """E2: the web 0.9.9 index does not penalize a fixed asymmetric shape."""
+    t, c = _contour(shape="rise", rise=0.25)
+    tu, cu, full = _full_cycles(t, c)
+    f0 = 220.0 * 2.0 ** (c / 1200.0)
+    res = compute_web_corefm(full, t, f0, [(0.0, 3.0)])
+    _check(res["CoreFM_Web099"], 95.0, 100.0, "web Core FM, 25 % rise")
+
+
 def main():
     tests = [
         test_sine_full_cycle_and_edges,
@@ -202,6 +232,8 @@ def main():
         test_corefm_phase_scale_203,
         test_pitch_tracker_extent,
         test_noise_floor_estimator,
+        test_shape_codebook,
+        test_web_corefm_asymmetric,
     ]
     for test in tests:
         test()
