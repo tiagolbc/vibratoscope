@@ -157,6 +157,111 @@ Core FM weights, caps and labels are unchanged from 2.0.3: dynamic stability 0.2
 - **Change.** The 2.0.3 patch was applied unchanged. Native values are clipped to 0-100, the fallback is expressed in percent, and legacy 0-1 inputs require `phase_continuity_input_scale='fraction'`.
 - **Verification.** The 2.0.3 regression script passes all 37 checks.
 
+### C13. Web 0.9.9 Core FM as a separate index (`web_corefm.py`)
+
+- **Decision.** Tiago chose to keep the published 2.0.3 Core FM (`Integrated_*` fields) unchanged as the primary index and to report the web 0.9.9 index separately as `CoreFM_Web099`, with its components and label.
+- **Port.** The port reproduces:
+  - the stable core and fragmentation rule;
+  - the SampEn with a quarter-period delay, scored as the excess over a periodic four-harmonic reference;
+  - the analytic-phase continuity with a one-period residual and a π/4 threshold;
+  - the rolling consistency;
+  - the weights 0.25/0.20/0.10/0.45 and the labels at 80/65/50.
+- **Comparison** (desktop full-cycle windows, native Praat track):
+
+| File | 2.0.3 Core FM | CoreFM_Web099 | Web 0.9.9 application |
+|---|---|---|---|
+| Sinusoid 5.5 Hz/50 c | 92.6 | 99.4 | 100 |
+| Rise 25 % | 58.1 | 98.7 | 99.9 |
+| Rise 35 % | 71.9 | 98.8 | 99.9 |
+| cos(x) + 0.3 cos(2x) | 64.2 | 99.4 | 99.9 |
+| Rate-modulated | 88.5 | 90.6 | 90.8 |
+| Extent-modulated | 83.5 | 84.0 | 84.3 |
+| Sinusoid 6.5 Hz/100 c | 89.8 | 99.6 | 100 |
+
+  The remaining differences (≤ 1.2 points) come from measuring the cycles on the 100 Hz desktop grid.
+- **Interpretation.** The two indices are not interchangeable. The 2.0.3 index penalizes a fixed asymmetric shape (entry E2 of the audit), whereas the web index does not.
+
+### C14. Shape codebook (`cycle_model.shape_codebook`)
+
+This is a port of the Web 0.9.9 codebook.
+
+- **Method.**
+  - Each complete cycle is described by harmonics 1 to 4 of its endpoint-detrended contour, aligned on the phase of the fundamental and scaled to unit norm.
+  - One-shape and two-shape models are compared using the k1 error, the k2 gain and the k2 transition entropy.
+  - Patterns: single repeated shape; two shapes in predictable order; two shapes in unpredictable order; variable shape.
+- **Results.** A fixed 25 % rise shape is classified as a single repeated shape (k1 error 1.3 %). Shapes that alternate strictly between 30 % and 70 % rise are classified as two shapes in predictable order (k2 gain 90 %, transition entropy 0.27 bit).
+- **Thresholds.** The thresholds are those of the web version and are descriptive.
+
+### C15. Regularity module and batch PCA (`regularity.py`)
+
+- **Verification.**
+  - `sample_entropy_acosta` equals an independent Richman-Moorman implementation to machine precision.
+  - The batch PCA equals scikit-learn PCA on the z-scored features: eigenvalues, explained variance and loadings agree up to sign, with differences below 1e-14.
+- **Change.**
+  - **Before.** Each SVD component had an arbitrary sign, so PC scores could flip between batches or library versions.
+  - **After.** The loading with the largest absolute value is made positive. This is the scikit-learn `svd_flip` convention applied to components.
+- **Result on a periodic 5.5 Hz/50 c contour.**
+
+| Measure | Value |
+|---|---|
+| Rate | 5.50 Hz |
+| Half-extent | 50.0 c |
+| Local jitter | 0.01 % |
+| SampEn | 0.12 |
+| DET | 1.00 |
+| L | 21.6 |
+
+- **Limitations, not changed.**
+  - The adaptive ε is chosen on a 0.05 grid. The achieved recurrence rate is therefore 0.048 to 0.054 rather than exactly 0.05.
+  - No Theiler window is applied beyond the main diagonal. Smooth contours sampled at 100 Hz therefore have high DET partly because of tangential motion (Marwan et al., 2007).
+  - The preliminary regularity index is a heuristic and not the published PCA model.
+
+### C16. AM/FM coupling (`vibrato_source_filter_amfm.py`, `vibrato_dynamics.py`)
+
+- **Test signals.** Synthetic harmonic tones at 220 Hz with 5.5 Hz/50 c FM:
+  - no AM;
+  - common (source) AM of ±20 %, delayed by 0 or 40 ms;
+  - a single resonance (700 Hz, 80 Hz bandwidth) with no source AM.
+- **Harmonic amplitude estimation.**
+  - **Problem.** Harmonic amplitudes were read by linear interpolation of the STFT magnitude at h x f0. The value then depended on the harmonic's position between bins. FM alone produced spurious harmonic-specific AM, and pure common AM was classified as "mixed filter and residual".
+  - **Change.** The amplitude is read at the quadratically interpolated log-magnitude peak of a 4x zero-padded STFT.
+  - **Result.** Pure common AM is now classified as "mostly residual or unexplained"; its harmonic-specific fraction fell from 0.26 to 0.12.
+- **Spectral envelope for the predicted filter AM.**
+  - **Problem.** The envelope binned all harmonic samples on a fine grid, and the bins between harmonics were empty. The envelope was therefore a staircase whose slope at each harmonic was near zero. The predicted filter AM explained 1 to 2 % of the AM produced by the resonance.
+  - **Change.** The envelope is sampled once per harmonic, and its slope is taken between neighbouring harmonics. The predicted per-harmonic AM now has the observed sign and magnitude (correlation 0.6 to 1.0 for harmonics away from the resonance peak).
+- **Lag convention.**
+  - **Problem.**
+    - The time lag was negative when AM followed FM: a 40 ms delay was reported as -40 ms. This contradicted the sign of the phase lag, which was positive when AM follows FM.
+    - Missing samples were removed before correlating, which misaligned the two series.
+    - The search range (±0.25 s) exceeded half a vibrato period.
+  - **Change.**
+    - Both modules use one convention: positive values mean that AM follows FM.
+    - The lag is computed on time-aligned series.
+    - The search is limited to half the dominant FM period.
+  - **Result.** A 40 ms delay gives +0.040 s in both modules and a phase lag of 79.6° (expected 79.2°).
+- **Remaining limitations.**
+  - The prediction assumes that harmonic levels depend on frequency only. A source spectral tilt defined per harmonic number is therefore partly attributed to the filter.
+  - A resonance narrower than the harmonic spacing is not represented.
+  - A filter can produce common-mode AM when all harmonics lie on the same skirt. The classification heuristic therefore cannot separate source and filter mechanisms unequivocally, and the module remains experimental.
+
+### C17. Research Profile (`research_profile.py`)
+
+- **Rate.**
+  - **Problem.** Rate was 1/(2 x half-cycle duration). For a periodic contour with a 25 % rise fraction this gave 5.98 Hz (true 5.5) with a CV of 28.9 %, no steady core was found, and the profile was labelled "fragmented multiphase".
+  - **Change.** Rate is now the reciprocal of the complete period(s) between same-kind extrema that contain the half-cycle.
+  - **Result.** 5.50 Hz, with a CV of 0.43 %.
+- **Steady core under drift.**
+  - **Problem.** Under a 200 cents/s drift, the HoE of rising and falling half-cycles alternated (41/59 cents). The local CV was near 20 %, so a steady vibrato had no steady core.
+  - **Change.** The steadiness test uses the mean of adjacent half-cycles, which cancels a linear drift.
+- **Rate trend labels.**
+  - **Problem.** Rate trends used a plateau floor of 3.0 and a strong slope of 6.0 per second, values meant for cents. As a result, a rate rise from 5 to 7 Hz was labelled "steady plateau".
+  - **Change.**
+    - Rate thresholds are now in Hz: a plateau floor of 0.2 Hz and a strong slope of 0.25 Hz/s.
+    - A strong monotonic change is tested before the plateau rule.
+  - **Result.** The rise from 5 to 7 Hz is now labelled "monotonic increase".
+- **Note.** The overall profile label still follows the extent trend.
+- **Remaining limitation.** The Research Profile reads extrema on its own 2-15 Hz component, so HoE for the 25 % rise shape is 43.2 cents (core pipeline: 47.1).
+
 ## New diagnostic: F0 noise floor (`f0_noise_floor.py`)
 
 This is a port of the Web 0.9.9 diagnostic.
@@ -169,7 +274,7 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
 ## Regression checks
 
 - `tests/validation_suite.py`: the 8 checks from 2.0.2 still pass.
-- `tests/validation_audit_2_1.py`: 9 checks cover the following:
+- `tests/validation_audit_2_1.py`: 15 checks cover the following:
   - sine rate and CV after the edge guard;
   - extent, rate, CV, same-anchor jitter and duration asymmetry for the 25 % rise;
   - split-trough timing;
@@ -178,7 +283,12 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
   - the SampEn template count;
   - the Core FM phase scale;
   - pYIN and harmonic-fallback extent;
-  - the noise-floor estimator.
+  - the noise-floor estimator;
+  - the shape codebook;
+  - the web Core FM for an asymmetric shape;
+  - AM/FM lag and labels;
+  - the PCA reference;
+  - Research Profile rate, drift and rate trend.
 
 ## Options that restore earlier behaviour
 
@@ -194,4 +304,5 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
 
 - Richman, J. S., & Moorman, J. R. (2000). Physiological time-series analysis using approximate entropy and sample entropy. *American Journal of Physiology - Heart and Circulatory Physiology*, 278(6), H2039-H2049.
 - Smith, J. O., & Serra, X. (1987). PARSHL: An analysis/synthesis program for non-harmonic sounds based on a sinusoidal representation. *Proceedings of the International Computer Music Conference*.
+- Marwan, N., Romano, M. C., Thiel, M., & Kurths, J. (2007). Recurrence plots for the analysis of complex systems. *Physics Reports*, 438(5-6), 237-329.
 - Smith, J. O. (2011). *Spectral Audio Signal Processing*. W3K Publishing.
