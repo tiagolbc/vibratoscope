@@ -1,8 +1,8 @@
-# 🎵 VibratoScope 2.0.2
+# 🎵 VibratoScope 2.1.0
 
 **VibratoScope** is an open-source Python environment for high-resolution analysis of vocal vibrato, designed for voice science, singing voice research, vocal pedagogy, and professional voice applications.
 
-Version **2.0.2** represents a major evolution from the original JOSS-era release. The desktop application now uses **PySide6** and includes expanded research-oriented analysis, visualization, export, and numerical validation.
+Version **2.1.0** is a research release. A scientific audit of 2.0.2 led to measurement corrections, the port of the cycle model of VibratoScope Web 0.9.9 (developed with Peter Pabon), a corrected Core FM definition, and an extended validation suite. Every analytic change is documented in [`CORRECTIONS_2_1_0.md`](CORRECTIONS_2_1_0.md).
 
 > **JOSS submission snapshot:** the historical software version associated with JOSS review **openjournals/joss-reviews#10085** is preserved unchanged in the branch [`joss-submission-10085`](https://github.com/tiagolbc/vibratoscope/tree/joss-submission-10085). The `main` branch now tracks active VibratoScope development.
 
@@ -13,7 +13,7 @@ Version **2.0.2** represents a major evolution from the original JOSS-era releas
 
 ## Current desktop version
 
-**VibratoScope 2.0.2**
+**VibratoScope 2.1.0**
 
 Main launcher:
 
@@ -37,12 +37,14 @@ gui_pyside6_fixed.py
   - REAPER, when the optional `pyreaper` dependency is installed
   - SFEEDS
 - Interactive audio, waveform, spectrogram, and ROI-based analysis.
-- Automatic vibrato-cycle analysis.
+- Automatic vibrato-cycle analysis with the Web 0.9.9 cycle model: raw-contour extremum refinement, split- and flat-extremum rules, and a 20 ms gap rule.
+- Complete-cycle rate (same-kind extrema) as the primary rate, with rate CV, same-anchor period jitter and extent shimmer, and cycle-shape measures (amplitude and duration asymmetry).
 - Rate and extent analysis with sub-sample refinement.
 - Nonlinear regularity analysis.
 - Vibrato dynamics and time-varying analysis.
 - Research-oriented profiles and exports.
-- Integrated regularity analysis / Core FM-oriented outputs.
+- Integrated regularity analysis and the Core FM index (period-synchronous definition from 2.1.0; the published 2.0.3 values remain available), plus the Web 0.9.9 Core FM as a separate index.
+- Shape codebook of the cycle waveform and an F0 noise-floor diagnostic.
 - Modulation-shape analysis.
 - Complexity-oriented measures.
 - Experimental source-filter AM/FM analysis.
@@ -50,35 +52,41 @@ gui_pyside6_fixed.py
 - Audio recording support.
 - English and Brazilian Portuguese manuals included with the release.
 
-## Numerical corrections and validation in 2.0.2
+## What changed in 2.1.0
 
-Version 2.0.2 includes corrections to timing, cycle-extrema refinement, dynamic extent, HPS alignment, spectrogram axes, modulation-shape analysis, and related calculations.
+The corrections are listed in [`CORRECTIONS_2_1_0.md`](CORRECTIONS_2_1_0.md) (entries C1 to C23). Each entry gives the module, the problem with test values, the change, the result, and the option that restores the earlier behaviour. The main changes are:
 
-The reproducible numerical regression suite is located at:
+- **Rate and extent of asymmetric vibrato.** Extrema are read on the raw contour. For a vibrato with a 25 % rise fraction, the half-extent is 47.1 cents (2.0.2: 34.3 cents) and the rate is 5.503 Hz (true value 5.5 Hz).
+- **Edge handling and rHE.** Band-pass edge transients no longer inflate rate variability. The rHE middle line no longer has a -18 % bias.
+- **Pitch trackers.** The pYIN extent bias falls from about -33 % to -45 % to a few percent. HPS, SFEEDS and the harmonic fallback use sub-bin interpolation. The adaptive Praat floor is also used in Research Mode.
+- **Core FM.** The dynamic rate and extent that feed Core FM are averaged over one vibrato period, so periodic non-sinusoidal vibrato is no longer scored as irregular. Weights, caps and labels are unchanged. Setting `corefm_definition = "2.0.3"` reproduces the published 2.0.3 values.
+- **Other modules.** Corrections were made to Sample Entropy, the regularity PCA, AM/FM coupling, the Research Profile, vibrato dynamics, modulation shape and the complexity panel.
 
-```text
-tests/validation_suite.py
+Values from 2.0.x and 2.1.0 are not interchangeable for the half-extent of asymmetric vibrato, rate variability, jitter, rHE and Core FM.
+
+## Validation
+
+Two reproducible regression suites are included:
+
+```bash
+python tests/validation_suite.py       # 8 checks from 2.0.2
+python tests/validation_audit_2_1.py   # 19 checks for the 2.1.0 corrections
 ```
 
-It covers eight reference checks, including:
+All checks use synthetic signals with known rate, extent and shape. Further outputs are in `VALIDATION_RESULTS.csv` and `CORRECTIONS_AND_VALIDATION.md`.
 
-1. exact 100 Hz resampling grid;
-2. vibrato rate and half-extent on synthetic sinusoidal contours;
-3. protection against artificial grid-related jitter;
-4. Research Profile rate and HoE behavior;
-5. Dynamic Extent invariance across vibrato rates;
-6. classification of fast sinusoidal modulation;
-7. preservation of non-sinusoidal modulation shape;
-8. HPS alignment on known harmonic signals.
+## Installers
 
-Detailed outputs are provided in:
+The Windows installer and the macOS disk images (Apple Silicon and Intel) are attached to the GitHub release. They are built by the GitHub Actions workflow in `.github/workflows/build.yml`. Each build runs both validation suites and a headless self-test of the packaged application (`VibratoScope --selftest result.json`).
 
-- `VALIDATION_RESULTS.csv`
-- `CORRECTIONS_AND_VALIDATION.md`
+To build locally:
+
+- **Windows:** `packaging\build_windows.ps1` (requires Python 3.11 and NSIS).
+- **macOS:** `packaging/build_macos.sh`.
 
 ## Installation
 
-Python 3.9+ is recommended.
+Python 3.11 is recommended.
 
 ```bash
 git clone https://github.com/tiagolbc/vibratoscope.git
@@ -123,7 +131,7 @@ https://github.com/openjournals/joss-reviews/issues/10085
 
 ## Citation
 
-If you use VibratoScope in research, cite the software version used. The project has been archived on Zenodo and the repository contains a `CITATION.cff` file for citation export.
+If you use VibratoScope in research, cite the software version used. The project is archived on Zenodo, and the repository contains a `CITATION.cff` file for citation export. When you report Core FM, state the definition used: 2.1.0 (period-synchronous) or 2.0.3.
 
 Previous project DOI used by the repository:
 
