@@ -106,6 +106,7 @@ from cycle_model import (
     full_cycle_measurements,
     summarize_full_cycles,
 )
+from f0_noise_floor import noise_floor_for_regions
 from audio_recorder import AudioRecorder
 
 from regularity import (
@@ -4587,6 +4588,9 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "Shape_Duration_Asymmetry_%": summary_data.get("Shape_Duration_Asymmetry_percent", np.nan),
             "Shape_Contour_Skewness": summary_data.get("Shape_Contour_Skewness", np.nan),
             "Shape_Cycle_MAD_cents": summary_data.get("Shape_Cycle_MAD_cents", np.nan),
+            "F0NoiseFloor_SD_cents": summary_data.get("F0NoiseFloor_SD_cents", np.nan),
+            "F0NoiseFloor_Ratio_to_HalfExtent_%": summary_data.get("F0NoiseFloor_Ratio_to_HalfExtent_%", np.nan),
+            "F0NoiseFloor_Level": summary_data.get("F0NoiseFloor_Level", "unavailable"),
 
             "CV_Rate_Filtered_%": summary_data.get("CV_Rate_Filtered_%", np.nan),
             "CV_Rate_NoFilter_%": summary_data.get("CV_Rate_NoFilter_%", np.nan),
@@ -9416,6 +9420,16 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 if self.actual_pitch_method.get() == "praat"
                 else np.nan
             ),
+            "PYIN_FrameLength_s": (
+                float(__import__("pitch").LAST_PYIN_INFO.get("frame_length_s", np.nan))
+                if self.actual_pitch_method.get() == "yin"
+                else np.nan
+            ),
+            "PYIN_SearchFloor_Hz": (
+                float(__import__("pitch").LAST_PYIN_INFO.get("fmin_used_hz", np.nan))
+                if self.actual_pitch_method.get() == "yin"
+                else np.nan
+            ),
             "ExtentMode": analysis_options["extent_mode"].upper(),
             "ExtentSource": analysis_options["extent_source"],
             "ResampleMethod": analysis_options["resample_method"],
@@ -9460,6 +9474,13 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 pass
 
         self._apply_full_cycle_summary(summary_data, analysis_options, paths)
+        try:
+            summary_data.update(noise_floor_for_regions(
+                pitch_times_source, pitch_values_source, selected_regions,
+                summary_data.get("mean_extent_unsmoothed", np.nan),
+            ))
+        except Exception as exc:
+            print(f"[WARN] F0 noise-floor diagnostic failed: {exc}")
         summary_data["ROI_InterpretationNote"] = self._build_roi_interpretation_note(summary_data)
 
         df_avg = pd.DataFrame([{**summary_data, "File_Name": os.path.basename(file_path)}])

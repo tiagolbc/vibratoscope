@@ -21,7 +21,9 @@ sys.path.insert(0, str(ROOT))
 import core  # noqa: E402
 import filters  # noqa: E402
 import utils  # noqa: E402
+import pitch  # noqa: E402
 import vibrato_integrated_regularity as vir  # noqa: E402
+from f0_noise_floor import tracker_noise_floor  # noqa: E402
 from cycle_model import (  # noqa: E402
     full_cycle_measurements,
     half_cycles_from_params,
@@ -153,6 +155,42 @@ def test_corefm_phase_scale_203():
     _check(res["Integrated_Component_PhaseSlipContinuity"], 0.5 - 1e-9, 0.5 + 1e-9, "phase component")
 
 
+def _synth_voice(f0=220.0, rate=5.5, ext=50.0, dur=3.0, sr=22050, nh=15):
+    t = np.arange(int(dur * sr)) / sr
+    f = f0 * 2.0 ** (ext * np.sin(2 * np.pi * rate * t) / 1200.0)
+    ph = 2 * np.pi * np.cumsum(f) / sr
+    y = sum(10 ** (-12 * np.log2(h) / 20) * np.sin(h * ph) for h in range(1, nh + 1))
+    return 0.8 * y / np.max(np.abs(y)), sr
+
+
+def _fitted_extent(t, f0, rate):
+    m = (t > 0.5) & (t < 2.5) & np.isfinite(f0)
+    c = 1200 * np.log2(f0[m] / np.nanmedian(f0[m]))
+    X = np.c_[np.sin(2 * np.pi * rate * t[m]), np.cos(2 * np.pi * rate * t[m]), np.ones(m.sum())]
+    co = np.linalg.lstsq(X, c, rcond=None)[0]
+    return float(np.hypot(co[0], co[1]))
+
+
+def test_pitch_tracker_extent():
+    """E1/E8: pYIN frame and harmonic-fallback window no longer attenuate extent."""
+    y, sr = _synth_voice()
+    t, f0 = pitch.extract_pitch_with_yin(y, sr, 50.0, 1500.0)
+    _check(_fitted_extent(np.asarray(t), np.asarray(f0), 5.5), 47.0, 51.0, "pYIN fitted extent")
+    th, fh, hn = pitch.extract_harmonic_pitch(y, sr, f0_est=220.0)
+    _check(_fitted_extent(np.asarray(th), np.asarray(fh) / hn, 5.5), 46.0, 51.0, "harmonic fallback extent")
+
+
+def test_noise_floor_estimator():
+    """Noise SD of white noise added to a vibrato contour is recovered within 10 %."""
+    t = np.arange(0, 3, 0.005)
+    est = []
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        c = 50 * np.sin(2 * np.pi * 5.5 * t) + 2.0 * rng.standard_normal(t.size)
+        est.append(tracker_noise_floor(c, 200.0)["sigma_cents"])
+    _check(float(np.mean(est)), 1.8, 2.2, "noise floor SD")
+
+
 def main():
     tests = [
         test_sine_full_cycle_and_edges,
@@ -162,6 +200,8 @@ def main():
         test_gap_rule,
         test_sample_entropy_template_count,
         test_corefm_phase_scale_203,
+        test_pitch_tracker_extent,
+        test_noise_floor_estimator,
     ]
     for test in tests:
         test()

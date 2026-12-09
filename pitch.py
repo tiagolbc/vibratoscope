@@ -212,6 +212,46 @@ def extract_pitch_with_praat_adaptive(
     return (times_first, freqs_first, info) if return_info else (times_first, freqs_first)
 
 
+LAST_PYIN_INFO = {}
+
+
+def _qifft_offset(mag, k):
+    """Fractional bin offset of a spectral peak (quadratic fit to log magnitude).
+
+    Quadratically interpolated FFT peak estimation (Smith and Serra, 1987;
+    Smith, Spectral Audio Signal Processing, 2011). Returns 0 at the spectrum
+    edges or when the three log magnitudes do not form a maximum.
+    """
+    mag = np.asarray(mag, dtype=float)
+    if k <= 0 or k >= mag.size - 1:
+        return 0.0
+    eps = np.finfo(float).tiny
+    a, b, c = np.log(np.maximum(mag[k - 1:k + 2], eps))
+    denom = a - 2.0 * b + c
+    if not np.isfinite(denom) or denom >= 0:
+        return 0.0
+    p = 0.5 * (a - c) / denom
+    return float(np.clip(p, -0.5, 0.5))
+
+
+def _parabolic_offset(values, k):
+    """Fractional offset of a maximum from a parabola through three samples."""
+    v = np.asarray(values, dtype=float)
+    if k <= 0 or k >= v.size - 1:
+        return 0.0
+    a, b, c = v[k - 1:k + 2]
+    denom = a - 2.0 * b + c
+    if not np.isfinite(denom) or denom >= 0:
+        return 0.0
+    return float(np.clip(0.5 * (a - c) / denom, -0.5, 0.5))
+
+
+def _pyin_frame_length(sr, fmin, minimum=512):
+    """Smallest power-of-two frame holding two periods of ``fmin``."""
+    need = 2.0 * float(sr) / max(float(fmin), 1e-6)
+    return int(max(minimum, 2 ** int(np.ceil(np.log2(need)))))
+
+
 def extract_pitch_with_yin(
     audio_data,
     sr,
@@ -219,7 +259,8 @@ def extract_pitch_with_yin(
     fmax=1500.0,
     file_path=None,
     time_step=0.005,
-    frame_length=2048
+    frame_length=None,
+    adaptive=True,
 ):
     """
     Extract pitch using librosa.pyin.
@@ -238,8 +279,26 @@ def extract_pitch_with_yin(
         If provided, saves a TXT file alongside the source file.
     time_step : float
         Desired time step in seconds.
-    frame_length : int
-        Analysis frame length in samples.
+    frame_length : int or None
+        Analysis frame length in samples. ``None`` (default since 2.1.0)
+        selects it automatically (see Notes); an integer reproduces a fixed
+        frame (2.0.x used 2048 samples).
+    adaptive : bool
+        With ``frame_length=None``, run a preliminary pass and raise the
+        search floor to 0.75 x the preliminary median F0 before choosing the
+        frame, as for the adaptive Praat floor.
+
+    Notes
+    -----
+    pYIN averages the difference function over the analysis frame, so the
+    frame acts as a low-pass filter on the F0 contour. The 2.0.x frame of
+    2048 samples (93 ms at 22.05 kHz) reduced the measured extent of a
+    5.5 Hz, 50-cent sinusoidal vibrato to about 33 cents (-33 %) and of a
+    6.5 Hz, 100-cent vibrato to about 55 cents (-45 %) in the 2.1.0 audit.
+    The frame is now the smallest power of two holding two periods of the
+    search floor (minimum 512 samples). With a 50 Hz floor the frame is
+    1024 samples at 22.05 kHz (about -9 % on the same signals); with the
+    adaptive floor for a 220 Hz voice it is 512 samples (about -2 %).
 
     Returns
     -------
@@ -248,11 +307,26 @@ def extract_pitch_with_yin(
     """
     audio_data = _as_float_array(audio_data)
     hop_length = max(1, int(round(time_step * sr)))
+    fmin_used = float(fmin)
+    preliminary_median = np.nan
+
+    if frame_length is None:
+        if adaptive:
+            f0_pre, _, _ = librosa.pyin(
+                audio_data, sr=sr, fmin=float(fmin), fmax=float(fmax),
+                frame_length=_pyin_frame_length(sr, fmin, minimum=2048),
+                hop_length=hop_length,
+            )
+            f0_pre = _sanitize_pitch_track(f0_pre, fmin=fmin, fmax=fmax)
+            if np.any(np.isfinite(f0_pre)):
+                preliminary_median = float(np.nanmedian(f0_pre))
+                fmin_used = float(min(max(float(fmin), 0.75 * preliminary_median), float(fmax) / 2.0))
+        frame_length = _pyin_frame_length(sr, fmin_used)
 
     f0, _, _ = librosa.pyin(
         audio_data,
         sr=sr,
-        fmin=float(fmin),
+        fmin=fmin_used,
         fmax=float(fmax),
         frame_length=int(frame_length),
         hop_length=hop_length
@@ -260,6 +334,14 @@ def extract_pitch_with_yin(
 
     f0 = _sanitize_pitch_track(f0, fmin=fmin, fmax=fmax)
     times = librosa.times_like(f0, sr=sr, hop_length=hop_length)
+
+    LAST_PYIN_INFO.clear()
+    LAST_PYIN_INFO.update({
+        "frame_length_samples": int(frame_length),
+        "frame_length_s": float(frame_length) / float(sr),
+        "fmin_used_hz": fmin_used,
+        "preliminary_median_f0_hz": preliminary_median,
+    })
 
     _save_pitch_txt(file_path, "_pitch_yin.txt", times, f0)
     return _as_float_array(times), f0
@@ -360,7 +442,13 @@ def extract_pitch_with_hps(
         if not np.any(valid):
             continue
 
-        peak_freq = hps_freqs[valid][np.argmax(hps_log[valid])]
+        valid_idx = np.flatnonzero(valid)
+        k_peak = int(valid_idx[np.argmax(hps_log[valid])])
+        bin_hz = float(freqs[1] - freqs[0]) if len(freqs) > 1 else 0.0
+        # 2.1.0: sub-bin refinement. Without it the estimate is quantized to
+        # the zero-padded bin (6.25 Hz for a 40 ms frame), about 49 cents
+        # at 220 Hz, which is comparable to a vibrato half-extent.
+        peak_freq = float(freqs[k_peak] + _parabolic_offset(hps_log, k_peak) * bin_hz)
 
         # Harmonic correction: prefer a lower subharmonic if supported by the original spectrum
         for h in range(int(num_harmonics), 1, -1):
@@ -368,7 +456,9 @@ def extract_pitch_with_hps(
             if fmin <= possible_f0 <= fmax:
                 idx = np.argmin(np.abs(freqs - possible_f0))
                 if 0 <= idx < len(spectrum) and spectrum[idx] > 0.1 * np.nanmax(spectrum):
-                    peak_freq = possible_f0
+                    lo, hi = max(1, idx - 1), min(len(spectrum) - 2, idx + 1)
+                    k_sub = lo + int(np.argmax(spectrum[lo:hi + 1]))
+                    peak_freq = float(freqs[k_sub] + _qifft_offset(spectrum, k_sub) * bin_hz)
                     break
 
         if fmin <= peak_freq <= fmax:
@@ -431,7 +521,7 @@ def extract_pitch_with_reaper(audio_data, sr, fmin=50.0, fmax=1500.0, file_path=
 # HARMONIC PITCH EXTRACTION
 ########################################
 
-def extract_harmonic_pitch(y, sr, f0_est=None, candidate_harmonics=(2, 3, 4, 5), n_fft=2048, hop_length=512, search_bins=4):
+def extract_harmonic_pitch(y, sr, f0_est=None, candidate_harmonics=(2, 3, 4, 5), n_fft=4096, hop_length=None, search_bins=4, win_length=1024):
     """
     Extract a harmonic-based pitch contour from the STFT.
 
@@ -472,7 +562,16 @@ def extract_harmonic_pitch(y, sr, f0_est=None, candidate_harmonics=(2, 3, 4, 5),
     if y.size == 0:
         return None, None, None
 
-    D = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop_length))
+    # 2.1.0: a 1024-sample Hann window (46 ms at 22.05 kHz) zero-padded to
+    # n_fft = 4096. The 2.0.x 2048-sample window (93 ms) averaged the
+    # harmonic frequency over about half a vibrato cycle and reduced the
+    # measured extent; zero-padding keeps the search grid fine.
+    # The hop is 5 ms by default (2.0.x: 512 samples, 23 ms), so that vibrato
+    # extrema are sampled as densely as with the other trackers.
+    if hop_length is None:
+        hop_length = max(1, int(round(0.005 * sr)))
+    win_length = int(min(int(win_length), int(n_fft))) if win_length else int(n_fft)
+    D = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop_length, win_length=win_length))
     if D.size == 0:
         return None, None, None
 
@@ -521,18 +620,30 @@ def extract_harmonic_pitch(y, sr, f0_est=None, candidate_harmonics=(2, 3, 4, 5),
 
     harmonic_contour = np.full(D.shape[1], np.nan, dtype=float)
 
+    # Search half-width: the larger of the requested bins (expressed on the
+    # 2048-point grid of 2.0.x, so that the width in Hz is unchanged) and
+    # +/-150 cents around the expected harmonic.
+    bin_hz_grid = float(freqs[1] - freqs[0]) if len(freqs) > 1 else 1.0
+    width_hz = max(int(search_bins) * float(sr) / 2048.0,
+                   expected_track * (2.0 ** (150.0 / 1200.0) - 1.0))
+    frame_search_bins = max(1, int(np.ceil(width_hz / bin_hz_grid)))
+
     for i in range(D.shape[1]):
         spectrum = D[:, i]
         idx_center = np.argmin(np.abs(freqs - expected_track))
-        start_bin = max(0, idx_center - search_bins)
-        end_bin = min(len(freqs), idx_center + search_bins + 1)
+        start_bin = max(0, idx_center - frame_search_bins)
+        end_bin = min(len(freqs), idx_center + frame_search_bins + 1)
 
         local_amp = spectrum[start_bin:end_bin]
         if local_amp.size == 0 or np.nanmax(local_amp) <= 0:
             continue
 
-        local_idx = np.argmax(local_amp)
-        freq_est = freqs[start_bin + local_idx]
+        k_peak = start_bin + int(np.argmax(local_amp))
+        # 2.1.0: quadratic interpolation of the log-magnitude peak. The 2.0.x
+        # bin-centre estimate was quantized to sr / n_fft (10.8 Hz at
+        # 22.05 kHz with n_fft = 2048).
+        bin_hz = float(freqs[1] - freqs[0]) if len(freqs) > 1 else 0.0
+        freq_est = freqs[k_peak] + _qifft_offset(spectrum, k_peak) * bin_hz
         harmonic_contour[i] = freq_est
 
     harmonic_contour = _sanitize_pitch_track(harmonic_contour)
