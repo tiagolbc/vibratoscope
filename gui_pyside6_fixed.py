@@ -101,6 +101,11 @@ from core import (
     compute_jitter_metrics,
     exclude_edge_half_cycles,
 )
+from cycle_model import (
+    half_cycles_from_params,
+    full_cycle_measurements,
+    summarize_full_cycles,
+)
 from audio_recorder import AudioRecorder
 
 from regularity import (
@@ -3752,6 +3757,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "detailed_nofilter_csv": os.path.join(save_dir, f"{base_name}_detailed_vibrato_data_nofilter.csv"),
             "detailed_nofilter_smoothed_csv": os.path.join(save_dir, f"{base_name}_detailed_vibrato_data_nofilter_smoothed.csv"),
             "region_csv": os.path.join(save_dir, f"{base_name}_region_vibrato_data.csv"),
+            "full_cycles_csv": os.path.join(save_dir, f"{base_name}_full_cycle_data.csv"),
             "averaged_csv": os.path.join(save_dir, f"{base_name}_averaged_vibrato_data.csv"),
             "quick_csv": os.path.join(save_dir, f"{base_name}_file_quick_summary.csv"),
 
@@ -4394,6 +4400,73 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             return None
         return np.concatenate(segments)
 
+    def _apply_full_cycle_summary(self, summary_data, analysis_options, paths):
+        """Add complete-cycle measures and make them the primary rate (2.1.0).
+
+        Half-cycle rate (1 / (2 x half-cycle duration)) is biased upward and its
+        variability is inflated when rise and fall durations differ, even for a
+        perfectly periodic contour. The complete-cycle rate (reciprocal
+        duration between same-kind extrema) is unbiased for periodic shapes.
+        The half-cycle values remain available as HalfCycle_* fields, and
+        analysis_options['primary_rate_definition'] = 'half_cycle' restores
+        the 2.0.x primary fields.
+        """
+        full = list(getattr(self, "full_cycle_windows", []) or [])
+        fc = summarize_full_cycles(full)
+        summary_data.update(fc)
+        summary_data["HalfCycle_Mean_Rate_Hz"] = summary_data.get("mean_rate_unsmoothed", np.nan)
+        summary_data["HalfCycle_SD_Rate_Hz"] = summary_data.get("stdev_rate_unsmoothed", np.nan)
+        summary_data["HalfCycle_Median_Rate_Hz"] = summary_data.get("median_rate_unsmoothed", np.nan)
+        summary_data["HalfCycle_CV_Rate_%"] = summary_data.get("Global_CV_Rate_%", np.nan)
+        gj = summary_data.get("Global_Jitter", np.nan)
+        summary_data["CV_HalfCycleDuration_%"] = 100.0 * gj if np.isfinite(gj) else np.nan
+
+        regions = list(getattr(self, "cycle_model_regions", []) or [])
+        summary_data["CycleModel"] = "shape_adaptive (web 0.9.9)" if regions else "detection (2.0.x)"
+        summary_data["CycleModel_ShapePreserved_Regions"] = int(sum(1 for r in regions if r.get("preserve_shape")))
+        summary_data["CycleModel_Regions"] = int(len(regions))
+        summary_data["CycleModel_Rejected_HalfCycles"] = int(sum(int(r.get("n_rejected_half_cycles", 0)) for r in regions))
+        summary_data["CycleModel_Split_Extrema"] = int(sum(int(r.get("n_split_extrema", 0)) for r in regions))
+
+        primary = str(analysis_options.get("primary_rate_definition", "full_cycle")).strip().lower()
+        summary_data["PrimaryRateDefinition"] = primary
+        if primary == "full_cycle" and fc.get("FullCycle_Windows", 0) >= 2:
+            rates = np.array([c["rate_hz"] for c in full], dtype=float)
+            rates = rates[np.isfinite(rates)]
+            summary_data["mean_rate_unsmoothed"] = fc["FullCycle_Rate_Hz"]
+            summary_data["stdev_rate_unsmoothed"] = fc["FullCycle_Rate_SD_Hz"]
+            summary_data["median_rate_unsmoothed"] = float(np.median(rates)) if rates.size else np.nan
+            summary_data["Global_CV_Rate_%"] = fc["FullCycle_Rate_CV_percent"]
+
+        if full and paths and paths.get("full_cycles_csv"):
+            try:
+                pd.DataFrame(full).to_csv(paths["full_cycles_csv"], index=False)
+            except Exception as exc:
+                print(f"[WARN] Could not save full-cycle table: {exc}")
+
+    def _collect_full_cycles(self, filtered_params, contour_times, contour_cents, all_idx, t_start, t_end, file_name):
+        """Complete-cycle windows for one region (web 0.9.9 cycle model)."""
+        try:
+            region_full = full_cycle_measurements(
+                half_cycles_from_params(filtered_params), contour_times, contour_cents
+            )
+        except Exception as exc:
+            print(f"[WARN] Full-cycle measurement failed: {exc}")
+            region_full = []
+        for c in region_full:
+            c["File_Name"] = file_name
+            c["Region_Start"] = t_start
+            c["Region_End"] = t_end
+        if not hasattr(self, "full_cycle_windows"):
+            self.full_cycle_windows = []
+        if not hasattr(self, "cycle_model_regions"):
+            self.cycle_model_regions = []
+        self.full_cycle_windows.extend(region_full)
+        info = getattr(all_idx, "cycle_model_info", None)
+        if isinstance(info, dict):
+            self.cycle_model_regions.append(dict(info))
+        return region_full
+
     def _compute_region_stats(self, df_region_cycles, region_pitch_hz, t_start, t_end, file_name):
         if df_region_cycles.empty:
             return None
@@ -4427,7 +4500,11 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "Avg_RFC_cents_per_s": avg_rfc,
             "StDev_RFC_cents_per_s": std_rfc,
             "Median_RFC_cents_per_s": median_rfc,
+            # 'Jitter' is kept for compatibility with 2.0.x exports. It is the
+            # coefficient of variation of half-cycle durations (a fraction),
+            # not a cycle-to-cycle jitter; see CV_HalfCycleDuration_%.
             "Jitter": jitter,
+            "CV_HalfCycleDuration_%": 100.0 * jitter if np.isfinite(jitter) else np.nan,
             "CV_Rate_%": cv_rate,
             "CV_Extent_%": cv_extent,
             "Avg_F0_Hz": avg_f0,
@@ -4489,6 +4566,27 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "Global_Jitter": summary_data.get("Global_Jitter", np.nan),
             "Global_CV_Rate_%": summary_data.get("Global_CV_Rate_%", np.nan),
             "Global_CV_HalfExtent_%": summary_data.get("Global_CV_Extent_%", np.nan),
+
+            # Complete-cycle model (2.1.0; port of VibratoScope Web 0.9.9)
+            "PrimaryRateDefinition": summary_data.get("PrimaryRateDefinition", "half_cycle"),
+            "CycleModel": summary_data.get("CycleModel", ""),
+            "CycleModel_ShapePreserved_Regions": summary_data.get("CycleModel_ShapePreserved_Regions", np.nan),
+            "FullCycle_Windows": summary_data.get("FullCycle_Windows", np.nan),
+            "FullCycle_Rate_Hz": summary_data.get("FullCycle_Rate_Hz", np.nan),
+            "FullCycle_Rate_CV_%": summary_data.get("FullCycle_Rate_CV_percent", np.nan),
+            "FullCycle_HalfExtent_cents": summary_data.get("FullCycle_HalfExtent_cents", np.nan),
+            "FullCycle_HalfExtent_CV_%": summary_data.get("FullCycle_HalfExtent_CV_percent", np.nan),
+            "FullCycle_Period_Jitter_SameAnchor_%": summary_data.get("FullCycle_Period_Jitter_SameAnchor_percent", np.nan),
+            "FullCycle_Extent_Shimmer_SameAnchor_%": summary_data.get("FullCycle_Extent_Shimmer_SameAnchor_percent", np.nan),
+            "HalfCycle_Mean_Rate_Hz": summary_data.get("HalfCycle_Mean_Rate_Hz", np.nan),
+            "HalfCycle_CV_Rate_%": summary_data.get("HalfCycle_CV_Rate_%", np.nan),
+            "CV_HalfCycleDuration_%": summary_data.get("CV_HalfCycleDuration_%", np.nan),
+            "Shape_Upper_Extent_cents": summary_data.get("Shape_Upper_Extent_cents", np.nan),
+            "Shape_Lower_Extent_cents": summary_data.get("Shape_Lower_Extent_cents", np.nan),
+            "Shape_Amplitude_Asymmetry_%": summary_data.get("Shape_Amplitude_Asymmetry_percent", np.nan),
+            "Shape_Duration_Asymmetry_%": summary_data.get("Shape_Duration_Asymmetry_percent", np.nan),
+            "Shape_Contour_Skewness": summary_data.get("Shape_Contour_Skewness", np.nan),
+            "Shape_Cycle_MAD_cents": summary_data.get("Shape_Cycle_MAD_cents", np.nan),
 
             "CV_Rate_Filtered_%": summary_data.get("CV_Rate_Filtered_%", np.nan),
             "CV_Rate_NoFilter_%": summary_data.get("CV_Rate_NoFilter_%", np.nan),
@@ -6319,6 +6417,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             extent_mode=options["extent_mode"],
             extent_source=options["extent_source"],
             rhe_window_size=options["rhe_window_size"],
+            extremum_model=options.get("extremum_model", "shape_adaptive"),
         )
         return cents_processed, peaks, troughs, cycle_times, cycle_extents, t_valid, raw_valid, all_idx
 
@@ -9005,6 +9104,8 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         all_cycle_params_nofilter = []
         region_list = []
         self.edge_guard_excluded_half_cycles = 0
+        self.full_cycle_windows = []
+        self.cycle_model_regions = []
         for reg_idx, (t_start, t_end) in enumerate(selected_regions):
             mask = (t_uniform >= t_start) & (t_uniform <= t_end)
             t_region = t_uniform[mask]
@@ -9034,6 +9135,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             else:
                 filtered_params = []
             if filtered_params:
+                region_full_cycles = self._collect_full_cycles(filtered_params, t_uniform, cents_uniform, all_idx, t_start, t_end, os.path.basename(file_path))
                 for cp in filtered_params:
                     cp["File_Name"] = os.path.basename(file_path)
                     cp["Region_Start"] = t_start
@@ -9041,6 +9143,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 df_region_cycles = create_vibrato_dataframe(filtered_params)
                 region_stats = self._compute_region_stats(df_region_cycles, region_pitch, t_start, t_end, os.path.basename(file_path))
                 if region_stats is not None:
+                    region_stats.update(summarize_full_cycles(region_full_cycles))
                     for cp in filtered_params:
                         cp.update({
                             "Region_Num_Cycles": region_stats["Num_Cycles"],
@@ -9099,6 +9202,8 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                             preserve_nans=True,
                         )
                         self.edge_guard_excluded_half_cycles = 0
+                        self.full_cycle_windows = []
+                        self.cycle_model_regions = []
                         pitch_times_source = t_h.copy()
                         pitch_values_source = harmonic_pitch / max(int(harmonic_num), 1)
                         all_cycle_params = []
@@ -9124,6 +9229,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                             else:
                                 filtered_params = []
                             if filtered_params:
+                                region_full_cycles = self._collect_full_cycles(filtered_params, t_uniform_h, cents_uniform_h, all_idx, t_start, t_end, os.path.basename(file_path))
                                 for cp in filtered_params:
                                     cp["File_Name"] = os.path.basename(file_path)
                                     cp["Region_Start"] = t_start
@@ -9132,6 +9238,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                                 df_region_cycles = create_vibrato_dataframe(filtered_params)
                                 region_stats = self._compute_region_stats(df_region_cycles, region_pitch, t_start, t_end, os.path.basename(file_path))
                                 if region_stats is not None:
+                                    region_stats.update(summarize_full_cycles(region_full_cycles))
                                     region_stats["Analysis"] = f"Harmonic {harmonic_num}"
                                     region_list.append(region_stats)
                                 all_cycle_params.extend(filtered_params)
@@ -9352,6 +9459,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             except Exception:
                 pass
 
+        self._apply_full_cycle_summary(summary_data, analysis_options, paths)
         summary_data["ROI_InterpretationNote"] = self._build_roi_interpretation_note(summary_data)
 
         df_avg = pd.DataFrame([{**summary_data, "File_Name": os.path.basename(file_path)}])
