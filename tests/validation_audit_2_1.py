@@ -272,6 +272,26 @@ def test_regularity_pca_matches_reference():
     assert np.all(L[idx, np.arange(L.shape[1])] > 0), "PCA sign convention"
 
 
+def _research(c, t):
+    import research_profile as rp
+    return rp.analyze_research_profile(t, 220.0 * 2 ** (c / 1200.0), "test")
+
+
+def test_research_profile_rate_drift_and_trend():
+    """Research profile: full-period rate, steady core under drift, rate-trend units."""
+    t = np.arange(0, 4, 0.005)
+    ph = 2 * np.pi * 5.5 * t
+    u = (ph / (2 * np.pi)) % 1
+    w = np.where(u < 0.75, 1 - 2 * u / 0.75, -1 + 2 * (u - 0.75) / 0.25)
+    r = _research(50 * w, t)
+    _check(r.full_mean_rate_hz, 5.45, 5.55, "research rate, 25 % rise")
+    _check(r.full_cv_rate_percent, 0.0, 1.5, "research CV rate, 25 % rise")
+    r = _research(50 * np.sin(ph) + 200 * t, t)
+    assert "no_steady_core" not in r.qc_flags, "steady vibrato with drift has no steady core"
+    r = _research(50 * np.sin(2 * np.pi * np.cumsum(5 + 0.5 * t) * 0.005), t)
+    assert r.rate_trend_label == "monotonic_increase", r.rate_trend_label
+
+
 def main():
     tests = [
         test_sine_full_cycle_and_edges,
@@ -288,6 +308,7 @@ def main():
         test_amfm_source_lag_and_label,
         test_amfm_no_am,
         test_regularity_pca_matches_reference,
+        test_research_profile_rate_drift_and_trend,
     ]
     for test in tests:
         test()

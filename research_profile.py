@@ -110,6 +110,8 @@ RESEARCH_PROFILE_DEFAULTS: Dict[str, float | str | bool] = {
     "plateau_min_cycles": 4,
     "rise_drop_ratio": 0.18,
     "strong_slope_cents_per_s": 6.0,
+    "strong_slope_rate_hz_per_s": 0.25,
+    "plateau_tol_floor_rate_hz": 0.2,
     "monotonicity_threshold": 0.60,
 
     # ---- new independent intended-middle-line settings for rHE ----
@@ -874,12 +876,30 @@ def _prepare_cycle_domain_series(
 
         cycle_center_t = 0.5 * (t1 + t2)
 
+        # 2.1.0: the rate of a half-cycle is the reciprocal of the complete
+        # period(s) between same-kind extrema that contain it (mean of the
+        # periods ending at t2 and starting at t1, where available). The
+        # 2.0.x value 1 / (2 x half-cycle duration) is biased upward and its
+        # CV inflated when rise and fall durations differ: for a periodic
+        # contour with a 25 % rise fraction it gave 5.98 Hz (true 5.5) with
+        # a CV of 28.9 %, and no steady core was found.
+        periods = []
+        if j >= 1:
+            p_prev = t2 - float(extrema_times_refined[j - 1])
+            if np.isfinite(p_prev) and p_prev > 0:
+                periods.append(p_prev)
+        if j + 2 < len(extrema_idx):
+            p_next = float(extrema_times_refined[j + 2]) - t1
+            if np.isfinite(p_next) and p_next > 0:
+                periods.append(p_next)
+        full_period = float(np.mean(periods)) if periods else 2.0 * dt
+
         hoe = 0.5 * abs(c2 - c1)
         rhe = 0.5 * (abs(c1 - m1) + abs(c2 - m2))
 
         cycle_center_time_s.append(cycle_center_t)
         cycle_time_s.append(dt)
-        rate_hz.append(1.0 / (2.0 * dt))
+        rate_hz.append(1.0 / full_period)
         hoe_cents.append(hoe)
         rhe_cents.append(rhe)
         cycle_start_idx.append(i1)
@@ -988,6 +1008,7 @@ def _trim_edges(x: np.ndarray, y: np.ndarray, trim_cycles: int) -> Tuple[np.ndar
 
 
 def _classify_trend_label(
+    strong_slope: float,
     slope_per_s: float,
     onset_strength: float,
     release_strength: float,
@@ -998,7 +1019,6 @@ def _classify_trend_label(
 ) -> str:
     rise_drop_ratio = float(options["rise_drop_ratio"])
     mono_thr = float(options["monotonicity_threshold"])
-    strong_slope = float(options["strong_slope_cents_per_s"])
 
     if plateau_score >= 0.80 and onset_strength >= rise_drop_ratio and release_strength >= rise_drop_ratio:
         return "rise_plateau_fall"
@@ -1009,14 +1029,17 @@ def _classify_trend_label(
     if plateau_score >= 0.80 and onset_strength < rise_drop_ratio and release_strength >= rise_drop_ratio:
         return "steady_to_release"
 
-    if plateau_score >= 0.85 and onset_strength < rise_drop_ratio and release_strength < rise_drop_ratio:
-        return "steady_plateau"
-
+    # 2.1.0: a consistent, strong monotonic change is tested before the
+    # plateau rule, because a moderate ramp stays within the plateau
+    # tolerance around its own median.
     if np.isfinite(monotonicity_rho) and np.isfinite(slope_per_s):
         if monotonicity_rho >= mono_thr and slope_per_s >= strong_slope:
             return "monotonic_increase"
         if monotonicity_rho <= -mono_thr and slope_per_s <= -strong_slope:
             return "monotonic_decrease"
+
+    if plateau_score >= 0.85 and onset_strength < rise_drop_ratio and release_strength < rise_drop_ratio:
+        return "steady_plateau"
 
     if np.isfinite(variability_percent) and variability_percent >= 18.0:
         return "variable_or_fragmented"
@@ -1072,7 +1095,13 @@ def _build_trend_descriptor(
     onset_strength = max(0.0, float((core_median - early_median) / denom)) if np.isfinite(early_median) else np.nan
     release_strength = max(0.0, float((core_median - late_median) / denom)) if np.isfinite(late_median) else np.nan
 
-    tol = max(3.0, float(options["plateau_tol_ratio"]) * abs(core_median))
+    # 2.1.0: absolute floors in the unit of the series. 2.0.x used a floor of
+    # 3.0 and a strong-slope threshold of 6.0 per second for every series,
+    # values meant for cents; for rate (Hz) they made every rate trend a
+    # plateau and a rise from 5 to 7 Hz was labelled steady.
+    is_rate = str(target_name).strip().lower().startswith("rate")
+    tol_floor = float(options.get("plateau_tol_floor_rate_hz", 0.2)) if is_rate else 3.0
+    tol = max(tol_floor, float(options["plateau_tol_ratio"]) * abs(core_median))
     if np.sum(np.isfinite(core_slice)) > 0:
         plateau_score = float(np.mean(np.abs(core_slice - core_median) <= tol))
     else:
@@ -1097,7 +1126,10 @@ def _build_trend_descriptor(
     else:
         delta_percent = np.nan
 
+    strong_slope = (float(options.get("strong_slope_rate_hz_per_s", 0.25)) if is_rate
+                    else float(options["strong_slope_cents_per_s"]))
     label = _classify_trend_label(
+        strong_slope=strong_slope,
         slope_per_s=slope_per_s,
         onset_strength=onset_strength,
         release_strength=release_strength,
@@ -1134,7 +1166,17 @@ def _find_steady_run(
     window_cycles = max(3, int(options["steady_window_cycles"]))
 
     local_cv_rate = _rolling_cv(rate_hz, window_cycles)
-    local_cv_hoe = _rolling_cv(hoe_cents, window_cycles)
+    # 2.1.0: under a linear pitch drift the HoE of rising and falling
+    # half-cycles alternates (e.g. 41/59 cents for a 50-cent vibrato with a
+    # 200 cents/s drift), which gave a local CV near 20 % and no steady core
+    # for a perfectly steady vibrato. The steadiness test uses the mean of
+    # adjacent half-cycles, which cancels a linear drift.
+    hoe_arr = _as_float_array(hoe_cents)
+    hoe_pair = hoe_arr.copy()
+    if hoe_arr.size >= 2:
+        hoe_pair[:-1] = 0.5 * (hoe_arr[:-1] + hoe_arr[1:])
+        hoe_pair[-1] = hoe_pair[-2]
+    local_cv_hoe = _rolling_cv(hoe_pair, window_cycles)
     local_cv_rhe = _rolling_cv(rhe_cents, window_cycles)
 
     median_hoe = _safe_nanmedian(hoe_cents)
