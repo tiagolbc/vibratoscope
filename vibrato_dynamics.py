@@ -1588,16 +1588,11 @@ def extract_vibrato_dynamics(
 
         coupling_r = _pearsonr_safe(vibrato_component, amplitude_component_db)
 
-        # Estimate a rough lag using cross-correlation on valid / z-scored data.
-        valid_xy = np.isfinite(vibrato_component) & np.isfinite(amplitude_component_db)
-        if np.sum(valid_xy) >= 10:
-            xv = vibrato_component[valid_xy]
-            yv = amplitude_component_db[valid_xy]
-            xv = (xv - np.mean(xv)) / (np.std(xv, ddof=0) + 1e-12)
-            yv = (yv - np.mean(yv)) / (np.std(yv, ddof=0) + 1e-12)
-            xcorr = np.correlate(xv, yv, mode="full")
-            lag_idx = int(np.argmax(xcorr) - (len(xv) - 1))
-            coupling_lag_s = lag_idx / fs
+        # Lag of the AM component after the FM component (2.1.0 convention:
+        # positive = AM follows FM; searched within half a vibrato period on
+        # time-aligned series; see am_lag_after_fm_s).
+        from vibrato_source_filter_amfm import am_lag_after_fm_s
+        coupling_lag_s = am_lag_after_fm_s(vibrato_component, amplitude_component_db, fs, max_lag_s=0.25)
 
         if np.isfinite(coupling_r):
             coupling_label = _label_fmam_correlation(coupling_r)
