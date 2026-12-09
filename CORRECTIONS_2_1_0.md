@@ -1,0 +1,197 @@
+# VibratoScope 2.1.0: corrections and validation record
+
+Author: Tiago Lima Bicalho Cruz
+
+This record lists every analytic change made between the local 2.6 development sources (derived from the published 2.0.2, Zenodo DOI 10.5281/zenodo.20854140) and version 2.1.0. Each entry gives the module, the problem, the evidence, the change, and the option that restores the earlier behaviour where one exists. All numbers come from synthetic signals with known rate, extent and shape. They were analysed with the code in this repository and the checks in `tests/validation_audit_2_1.py`.
+
+## Provenance
+
+1. Published 2.0.2 (Zenodo 10.5281/zenodo.20854140). This is the `main` branch of this repository.
+2. Local 2.6 development sources. These add an adaptive Praat floor in User Mode, robust 75th-percentile normalization in `vibrato_dynamics.py` and time-axis repair. They were imported unchanged as the starting point of this branch.
+3. Published 2.0.3 (Zenodo 10.5281/zenodo.23670255). Its only analytic change is the Core FM phase-continuity scale (entry C12). The 2.6 sources did not contain it, so it was applied here unchanged.
+4. Version 2.1.0. This version contains the corrections below and the port of the cycle model of VibratoScope Web 0.9.9, developed with Peter Pabon.
+
+Core FM weights, caps and labels are unchanged from 2.0.3: dynamic stability 0.25, nonlinear regularity 0.20, phase-slip continuity 0.10 and rolling consistency 0.45.
+
+## Test signals
+
+| Signal set | How it is made |
+|---|---|
+| Contour signals | F0 contours in cents sampled at 200 Hz, then resampled to the 100 Hz analysis grid: a sinusoid at 5.5 Hz with a 50-cent half-extent; piecewise-linear cycles with a rise fraction of 25 % or 35 %; cos(x) + 0.3 cos(2x); and rate- or extent-modulated variants. |
+| Audio signals | Harmonic tones (15 to 20 harmonics, -12 dB per octave) with sinusoidal vibrato: 220 Hz/5.5 Hz/50 cents, 220 Hz/6.5 Hz/100 cents, 440 Hz/6.0 Hz/80 cents and 110 Hz/5.0 Hz/40 cents. The same shapes were also synthesized as WAV files and tracked with Praat. |
+
+## Corrections
+
+### C1. Per-region band-pass edge transients (`gui_pyside6_fixed.py`, `filters.py`, `core.py`)
+
+- **Problem.** The vibrato band-pass was applied separately to each region. Its start-up transients produced spurious extrema near the region edges. On a perfect 5.5 Hz sine, the CV of rate was 1.8 % for the whole file and 3.1 % inside a region of interest.
+- **Change.**
+  - The contour is filtered once over the whole file and each region takes its slice.
+  - `filtfilt` uses odd padding of at least three periods of the low cut-off.
+  - `core.exclude_edge_half_cycles` drops half-cycles whose extrema lie within one median vibrato period of a voiced-segment edge (gap > 50 ms). The option is `edge_guard_periods`, default 1.0, and 0 disables it.
+  - The number of excluded half-cycles is reported as `EdgeGuard_Excluded_HalfCycles`.
+- **Result.** The CV of rate on the same sine is 0.63 % for both the whole file and the region.
+
+### C2. rHE middle line (`core.compute_middle_pitch_line_from_extrema`)
+
+- **Problem.** The intended middle line was a rolling mean of alternating extrema with an odd window. The window therefore held one more extremum of one kind than of the other, which biased rHE by about -18 %.
+- **Change.**
+  - The middle line is now the mean of two separately interpolated envelopes, one through the peaks and one through the troughs.
+  - Each envelope is smoothed with a rolling mean of `round(window/2)` extrema.
+- **Result.** rHE is 50.0 cents for a 50-cent sinusoid with drift of 0, 100 and 300 cents/s.
+
+### C3. Praat floor in Research Mode (`gui_pyside6_fixed.py`)
+
+- **Problem.** Research Mode used a fixed 50 Hz floor. Praat's analysis window depends on the floor, and with a 50 Hz floor the extent was reduced by 4 to 6 %. The adaptive two-pass floor (0.75 x the preliminary median F0) reduced it by about 1 %.
+- **Change.** The adaptive floor is used in both modes. `praat_fixed_floor=True` restores the fixed floor. The floor and the preliminary median are reported in the summary.
+- **Result** (audio signals):
+
+| Signal | Fixed 50 Hz floor | Adaptive floor |
+|---|---|---|
+| 220 Hz, 5.5 Hz, 50 cents | -4.2 % | -0.5 % |
+| 220 Hz, 6.5 Hz, 100 cents | -5.8 % | -0.6 % |
+| 440 Hz, 6.0 Hz, 80 cents | -5.0 % | -0.4 % |
+| 110 Hz, 5.0 Hz, 40 cents | -3.5 % | -1.3 % |
+
+- **Note.** The Core FM manuscript used the fixed floor of 50.114 Hz. Results from that study are reproduced with `praat_fixed_floor=True`.
+
+### C4. Filtered extent source (`core.detect_vibrato_cycles`)
+
+- **Problem.** With `extent_source='filtered'`, the zero-phase band-pass attenuates the extent near its cut-offs: -10 % at 8 Hz and -48 % at 9 Hz for the default 3-9 Hz band.
+- **Change.** A `RuntimeWarning` is emitted, and the help text recommends `raw` for research measurements.
+
+### C5. Sample Entropy template count (`utils.sample_entropy`, `regularity.sample_entropy_acosta`)
+
+- **Problem.** Templates of length m and m+1 were counted over different numbers of starting points. Richman and Moorman (2000) count both over the first N - m points. The difference reached 0.17 for series of 20 to 40 cycles.
+- **Change.** Both lengths use N - m templates.
+
+### C6. Dynamic stability weights (`vibrato_dynamics._compute_stability_index`)
+
+- **Problem.** Missing terms were not handled consistently.
+- **Change.** The weights are renormalized over the available terms, and NaN is returned when no term is available.
+
+### C7. Raw-contour extremum timing and level for asymmetric vibrato (`cycle_model.py`, `core.detect_vibrato_cycles`)
+
+- **Problem.**
+  - Extrema were located on the band-passed detection contour, which is close to a sinusoid. The raw contour was then read at those times.
+  - For asymmetric cycles the raw extremum occurs elsewhere, so HoE was underestimated: 34.3 instead of 50 cents with a 25 % rise fraction, and 39.0 with a 35 % rise fraction.
+  - Durations followed the symmetric detection contour, so the duration asymmetry could not be measured.
+- **Change.** This is a port of the VibratoScope Web 0.9.9 cycle model. It is selected by `extremum_model='shape_adaptive'`, the default; `'detection'` restores 2.0.x.
+  1. Each detection extremum is relocated on the raw contour within ±min(55 ms, 0.45 x the distance to the neighbouring extremum). Its time and level are refined with a five-point quartic fit (Newton iterations, accepted within one sample).
+  2. Split extrema keep the detection time. These are two separated local extrema of nearly equal level (depth ≥ 0.5 cent, level difference ≤ 35 % of the depth, separation ≥ 0.2 of the extremum spacing).
+  3. *Desktop addition.* Flat raw extrema also keep the detection time. An extremum is flat when its raw level at the detection time is within 2 % of the local peak-to-trough excursion. On the 100 Hz grid the double trough of cos(x) + 0.3 cos(2x) is often not resolved as two local minima. Without this rule the raw time alternated between the two minima, giving a complete-cycle CV of rate of 9.4 %. With the rule the CV is 0.36 %.
+  4. Raw times are used only when the contour is asymmetric. The test is: at least 8 complete cycles, and a median absolute amplitude or duration asymmetry above 5 %. Otherwise the detection times are kept and the levels are read from the raw contour at those times.
+  5. Half-cycles are rejected in three cases: they cross a run of missing F0 longer than 20 ms; the peak level does not exceed the trough level; or the times are not increasing. Their extent is returned as NaN, and `filter_vibrato_cycles` removes them.
+- **Result** (Praat adaptive floor, WAV files, region 0.3 to 2.9 s; web values from Web 0.9.9 on the same files):
+
+| Shape (true rate 5.5 Hz, half-extent 50 c) | 2.0.2 rate / HoE | 2.1.0 rate / HoE | 2.1.0 CV of rate | Web 0.9.9 rate / HoE |
+|---|---|---|---|---|
+| Sinusoid | 5.475 / 49.7 | 5.501 / 49.8 | 0.36 % | 5.500 / 50.0 |
+| Rise 25 % | 5.442 / 34.3 | 5.503 / 47.1 | 0.43 % | 5.500 / 47.1 |
+| Rise 35 % | 5.440 / 39.0 | 5.499 / 46.9 | 0.39 % | 5.500 / 47.1 |
+| cos(x) + 0.3 cos(2x) | 5.449 / 49.7 | 5.501 / 50.3 | 0.36 % | 5.500 / 50.4 |
+
+- **Note.** The remaining HoE deficit for the piecewise-linear shapes (about -6 %) is the same in the web version. It comes from the rounding of the sharp corners by the pitch tracker and the 100 Hz grid.
+- **Limitation.** Half-cycles are still screened with the half-cycle rate limits (2 to 15 Hz). A rise or fall shorter than about 33 ms (for example a rise fraction below about 18 % at 5.5 Hz) is therefore removed. Complete cycles that contain it are lost.
+
+### C8. Complete-cycle rate, variability and shape (`cycle_model.py`, `gui_pyside6_fixed.py`)
+
+- **Problem.**
+  - Rate was the mean of 1/(2 x half-cycle duration).
+  - When rise and fall durations differ, this is biased upward even for a perfectly periodic contour, and its variability does not reflect cycle-to-cycle change.
+  - With raw extremum times and a 25 % rise fraction, the half-cycle rate was 6.60 Hz and its CV 43.9 %, for a true rate of 5.5 Hz.
+- **Change.**
+  - **Complete-cycle windows.** Rate, half-extent, CV and shape are measured on complete-cycle windows between same-kind extrema. The windows advance by one half-cycle and overlap.
+  - **New fields:**
+    - `FullCycle_Rate_Hz`, `FullCycle_Rate_CV_percent`, `FullCycle_HalfExtent_cents`, `FullCycle_HalfExtent_CV_percent`.
+    - `FullCycle_Period_Jitter_SameAnchor_percent` and `FullCycle_Extent_Shimmer_SameAnchor_percent`: mean absolute difference of consecutive non-overlapping peak-anchored or trough-anchored periods (or full extents), divided by their mean. They are computed separately for each anchor and then averaged.
+    - `Shape_Upper_Extent_cents`, `Shape_Lower_Extent_cents`, `Shape_Amplitude_Asymmetry_percent` (positive when the upper excursion is larger), `Shape_Duration_Asymmetry_percent` (positive when the rise is longer), `Shape_Contour_Skewness` and `Shape_Cycle_MAD_cents`. These are computed from the contour detrended by the secant through the same-kind endpoints, with exact moments of the piecewise-linear contour.
+  - **Per-cycle table.** The per-cycle values are written to `*_full_cycle_data.csv`.
+  - **Primary rate.** The complete-cycle rate is now the primary rate (`mean_rate_unsmoothed`, `stdev_rate_unsmoothed`, `median_rate_unsmoothed`, `Global_CV_Rate_%`). The half-cycle values are kept as `HalfCycle_*`. `primary_rate_definition='half_cycle'` restores 2.0.x.
+- **Result.** Complete-cycle rate is 5.499 to 5.503 Hz for every shape above, with CV of rate 0.36 to 0.43 %. The duration asymmetry is -42.4 % for the 25 % rise (nominal -50 %) and -25.4 % for the 35 % rise (nominal -30 %).
+
+### C9. Naming of half-cycle duration variability (`gui_pyside6_fixed.py`)
+
+- **Problem.** The region field `Jitter` and the summary field `Global_Jitter` are the coefficient of variation of half-cycle durations, expressed as a fraction. They are not a cycle-to-cycle jitter.
+- **Change.**
+  - `CV_HalfCycleDuration_%` reports the same quantity in percent, under a correct name.
+  - The old fields are kept for compatibility with 2.0.x exports.
+  - Cycle-to-cycle period perturbation is given by `FullCycle_Period_Jitter_SameAnchor_percent`.
+
+### C10. pYIN frame length (`pitch.extract_pitch_with_yin`)
+
+- **Problem.**
+  - The frame was fixed at 2048 samples (93 ms at 22.05 kHz).
+  - pYIN integrates over the frame, so it low-pass filters the F0 contour. The extent was reduced by about 33 % (5.5 Hz, 50 c) and 45 % (6.5 Hz, 100 c).
+  - The audit range over the test set was -28 to -45 %.
+- **Change.**
+  - A preliminary pass raises the search floor to 0.75 x the median F0.
+  - The frame is the smallest power of two holding two periods of that floor, with a minimum of 512 samples. With an integer `frame_length`, the frame stays fixed as in 2.0.x.
+  - The frame and floor are reported as `PYIN_FrameLength_s` and `PYIN_SearchFloor_Hz`.
+- **Result.** Extent bias is -2.1 % (220 Hz, 5.5 Hz, 50 c), -3.4 % (220 Hz, 6.5 Hz, 100 c), -3.6 % (440 Hz, 6.0 Hz, 80 c) and -8.7 % (110 Hz, 5.0 Hz, 40 c). At low F0 the longer frame required by the floor still attenuates the contour.
+
+### C11. Spectral trackers: quantization and window length (`pitch.py`, `sfeeds.py`)
+
+- **Problem.** HPS, the harmonic fallback and SFEEDS returned bin-centre frequencies. At 220 Hz the zero-padded HPS bin of 6.25 Hz is about 49 cents, the harmonic-fallback bin of 10.8 Hz is about 84 cents and the 6 Hz Ltas bin is about 47 cents. Extent errors ranged from -36 % to +24 %.
+- **Change.**
+  - **HPS:** parabolic interpolation of the log-HPS peak. The subharmonic correction uses quadratic interpolation of the log-magnitude peak (Smith and Serra, 1987).
+  - **Harmonic fallback:**
+    - The 2.0.x analysis window was 93 ms. It is now a 1024-sample Hann window (46 ms) zero-padded to 4096 points.
+    - The hop is 5 ms (2.0.x: 23 ms).
+    - The peak is located by quadratic interpolation.
+    - The search half-width is the larger of the 2.0.x width in Hz and ±150 cents.
+  - **SFEEDS:** parabolic interpolation in the Ltas maximum queries.
+- **Result** (extent bias, audio signals):
+
+| Tracker | 220/5.5/50 | 220/6.5/100 | 440/6.0/80 | 110/5.0/40 |
+|---|---|---|---|---|
+| HPS | -3.0 % | -4.3 % | -4.2 % | -4.4 % |
+| Harmonic fallback | -3.5 % | -4.9 % | -4.2 % | -3.0 % |
+| SFEEDS | -13.5 % | -19.0 % | -16.1 % | -11.6 % |
+
+- **Remaining limitation.** SFEEDS analyses 0.1 s Gaussian frames, which attenuates vibrato extent. This frame belongs to the method's parameters and was not changed, so SFEEDS is not recommended for extent measurement.
+
+### C12. Core FM phase-continuity scale (`vibrato_integrated_regularity.py`), from 2.0.3
+
+- **Problem.** The phase-slip continuity index from `vibrato_dynamics` is on a 0-100 scale. Values of 1 or less were treated as fractions and multiplied by 100. The fallback continuity was returned on a 0-1 scale.
+- **Change.** The 2.0.3 patch was applied unchanged. Native values are clipped to 0-100, the fallback is expressed in percent, and legacy 0-1 inputs require `phase_continuity_input_scale='fraction'`.
+- **Verification.** The 2.0.3 regression script passes all 37 checks.
+
+## New diagnostic: F0 noise floor (`f0_noise_floor.py`)
+
+This is a port of the Web 0.9.9 diagnostic.
+
+1. The native F0 track, in cents, is high-pass filtered above 50 Hz, or above 25 Hz when the frame rate is below 125 Hz. The filter is two forward-backward passes of a second-order Butterworth section.
+2. The robust SD of the residual (1.4826 x MAD) is divided by the square root of the white-noise power fraction passed by the filter, which is the mean of |H|^8.
+
+The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent as `F0NoiseFloor_Ratio_to_HalfExtent_%`, and a level of low, moderate (≥ 2.5 %) or high (≥ 6 %). On a 5.5 Hz vibrato contour with added white noise of SD 2 cents, the mean estimate over 20 realizations is 1.96 cents. The thresholds are those of the web version. They are descriptive and have not been validated against perceptual or physiological criteria.
+
+## Regression checks
+
+- `tests/validation_suite.py`: the 8 checks from 2.0.2 still pass.
+- `tests/validation_audit_2_1.py`: 9 checks cover the following:
+  - sine rate and CV after the edge guard;
+  - extent, rate, CV, same-anchor jitter and duration asymmetry for the 25 % rise;
+  - split-trough timing;
+  - rHE under drift;
+  - the 20 ms gap rule;
+  - the SampEn template count;
+  - the Core FM phase scale;
+  - pYIN and harmonic-fallback extent;
+  - the noise-floor estimator.
+
+## Options that restore earlier behaviour
+
+| Option | Default | Earlier behaviour |
+|---|---|---|
+| `extremum_model` | `shape_adaptive` | `detection` |
+| `primary_rate_definition` | `full_cycle` | `half_cycle` |
+| `edge_guard_periods` | 1.0 | 0 |
+| `praat_fixed_floor` | False | True |
+| `extract_pitch_with_yin(frame_length=...)` | automatic | 2048 |
+
+## References
+
+- Richman, J. S., & Moorman, J. R. (2000). Physiological time-series analysis using approximate entropy and sample entropy. *American Journal of Physiology - Heart and Circulatory Physiology*, 278(6), H2039-H2049.
+- Smith, J. O., & Serra, X. (1987). PARSHL: An analysis/synthesis program for non-harmonic sounds based on a sinusoidal representation. *Proceedings of the International Computer Music Conference*.
+- Smith, J. O. (2011). *Spectral Audio Signal Processing*. W3K Publishing.
