@@ -340,6 +340,24 @@ def test_modulation_shape_frequency_and_asymmetry():
     assert shape.shape_label == "sinusoidal_like"
 
 
+def test_corefm_period_synchronous_default():
+    # C21: official Core FM definition from 2.1.0 (period-synchronous tracks).
+    import io
+    import contextlib
+    import vibrato_dynamics as vd
+    opts = dict(vd.DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS)
+    h2 = lambda t: 50.0 * (np.cos(2 * np.pi * 5.5 * t) + 0.3 * np.cos(4 * np.pi * 5.5 * t))
+    scores = []
+    for sync in (False, True):
+        r, _ = _dynamics(h2, options=dict(opts, period_synchronous_tracks=sync))
+        with contextlib.redirect_stdout(io.StringIO()):
+            ir = vir.analyze_integrated_vibrato_regularity(
+                r, None, options={"rolling_window_s": 0.5, "rolling_step_s": 0.1,
+                                  "rolling_min_valid_fraction": 0.5})
+        scores.append(ir.core_fm_regularity_index)
+    assert scores[0] < 60.0 and scores[1] > 90.0
+
+
 def main():
     tests = [
         test_sine_full_cycle_and_edges,
@@ -360,6 +378,7 @@ def main():
         test_dynamics_stationary_and_asymmetric,
         test_dynamics_2_0_3_compatibility_options,
         test_modulation_shape_frequency_and_asymmetry,
+        test_corefm_period_synchronous_default,
     ]
     for test in tests:
         test()

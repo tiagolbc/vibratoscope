@@ -297,9 +297,23 @@ This is a port of the Web 0.9.9 codebook.
   - A 0.2 s rate stall: 1 slip, continuity 68.5.
   - Smooth rate jitter: 0 slips.
 
-### C21. Core FM kept at 2.0.3 under C18-C20 (`vibrato_dynamics.py`, `gui_pyside6_fixed.py`)
+### C21. Core FM definition: 2.0.3 and period-synchronous (`vibrato_dynamics.py`, `gui_pyside6_fixed.py`)
 
-The published Core FM index is computed by the integrated-regularity layer from a dynamics result, so C18-C20 would change it. To keep the published 2.0.3 Core FM unchanged, the GUI computes the integrated layer from a second dynamics run with `DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS`. All `Integrated_*` outputs therefore keep the 2.0.3 definitions, and the `Dynamics_*` outputs use the 2.1.0 definitions. On four synthetic contours and seven synthetic WAV files, every integrated output, including `Integrated_CoreFMRegularityIndex`, is identical to the value before C18-C20. GUI option: `corefm_2_0_3_compatibility` (default True). This preserves the published values; it does not validate the 2.0.3 definition. The Core FM verification found that the same within-cycle ripple (C18) lowers the 2.0.3 Core FM for periodic non-sinusoidal vibrato (48-75 against 94-97 for sines). Whether a period-synchronous Core FM becomes the official definition is a decision of the author.
+The published Core FM index is computed by the integrated-regularity layer from a dynamics result, so C18-C20 would change it. To keep the published 2.0.3 Core FM unchanged, the GUI computes the integrated layer from a second dynamics run with `DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS`. All `Integrated_*` outputs therefore keep the 2.0.3 definitions, and the `Dynamics_*` outputs use the 2.1.0 definitions. On four synthetic contours and seven synthetic WAV files, every integrated output, including `Integrated_CoreFMRegularityIndex`, is identical to the value before C18-C20. GUI option: `corefm_2_0_3_compatibility` (default True). This preserves the published values; it does not validate the 2.0.3 definition. The Core FM verification found that the same within-cycle ripple (C18) lowers the 2.0.3 Core FM for periodic non-sinusoidal vibrato (48-75 against 94-97 for sines). The author adopted the corrected definition (2026-12-09), so from 2.1.0 the default is `corefm_definition = "2.0.3+period_sync"`:
+  - weights, caps and labels are unchanged;
+  - in the dynamics run that feeds the integrated layer, dynamic rate and extent are centred one-period moving averages of the raw analytic rate and the gain-corrected envelope. Here n = max(3, round(fs / median rate)), using valid positive rates, with edge-value padding;
+  - phase-slip continuity still uses the Savitzky-Golay rate as in 2.0.3.
+
+  Core FM values (2.0.3, then 2.1.0) on 3 s contours:
+  - sine: 91.86, then 95.71;
+  - cos(x) + 0.3 cos(2x): 55.49, then 92.91;
+  - 25 % rise: 48.70, then 93.75.
+
+  On the manuscript benchmark, the Core FM verification reports:
+  - synthetic set (216 WAV files): Spearman rho 0.722, then 0.751; AUC 0.998, then 1.000;
+  - periodic set (168 signals): minimum 92.34, then 95.51.
+
+  Set `corefm_definition = "2.0.3"` to reproduce the published values.
 
 ### C22. Modulation shape: frequency grid and asymmetry (`vibrato_modulation_shape.py`)
 
@@ -333,7 +347,7 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
 ## Regression checks
 
 - `tests/validation_suite.py`: the 8 checks from 2.0.2 still pass.
-- `tests/validation_audit_2_1.py`: 18 checks cover the following:
+- `tests/validation_audit_2_1.py`: 19 checks cover the following:
   - sine rate and CV after the edge guard;
   - extent, rate, CV, same-anchor jitter and duration asymmetry for the 25 % rise;
   - split-trough timing;
@@ -349,7 +363,7 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
   - the PCA reference;
   - Research Profile rate, drift and rate trend;
   - dynamics statistics, RFC and phase slips (C18-C20);
-  - the 2.0.3 dynamics compatibility options (C21);
+  - the 2.0.3 dynamics compatibility options and the period-synchronous Core FM (C21);
   - modulation-shape frequency and asymmetry (C22).
 
 ## Options that restore earlier behaviour
@@ -365,6 +379,7 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
 | `stable_stats_exclude_edge_guard` (dynamics) | True | False |
 | `rfc_within_cycle` (dynamics) | True | False |
 | `phase_slip_relative_deviation` (dynamics) | 0.40 | 0.50 |
+| `corefm_definition` (GUI) | `2.0.3+period_sync` | `2.0.3` |
 | `interpolate_dominant_peak` (modulation shape) | True | False |
 | `asymmetry_complete_cycles_only` (modulation shape) | True | False |
 
