@@ -591,7 +591,9 @@ def sample_entropy_acosta(
             return np.max(np.abs(a - b), axis=1)
 
     def _phi(m_len: int) -> float:
-        patterns = np.array([x[i:i + m_len] for i in range(len(x) - m_len + 1)], dtype=float)
+        # Richman & Moorman (2000): the same N - m templates are used for
+        # lengths m and m + 1 (VibratoScope 2.1.0; previously N - m_len + 1).
+        patterns = np.array([x[i:i + m_len] for i in range(len(x) - m)], dtype=float)
         n_patterns = patterns.shape[0]
         if n_patterns < 2:
             return 0.0
