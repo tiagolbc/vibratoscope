@@ -90,7 +90,13 @@ def load_audio(file_path, sr=22050):
 # PITCH EXTRACTION FUNCTIONS
 ########################################
 
-def extract_pitch_with_praat(wav_path, fmin=50.0, fmax=1500.0, time_step=0.005):
+def extract_pitch_with_praat(
+    wav_path,
+    fmin=50.0,
+    fmax=1500.0,
+    time_step=0.005,
+    save_txt=True,
+):
     """
     Extract pitch using Praat autocorrelation via Parselmouth.
 
@@ -104,6 +110,8 @@ def extract_pitch_with_praat(wav_path, fmin=50.0, fmax=1500.0, time_step=0.005):
         Pitch ceiling in Hz.
     time_step : float
         Time step in seconds.
+    save_txt : bool
+        If True, save the extracted contour beside the WAV file.
 
     Returns
     -------
@@ -120,8 +128,88 @@ def extract_pitch_with_praat(wav_path, fmin=50.0, fmax=1500.0, time_step=0.005):
     times = _as_float_array(pitch_obj.xs())
     freqs = _sanitize_pitch_track(pitch_obj.selected_array["frequency"], fmin=fmin, fmax=fmax)
 
-    _save_pitch_txt(wav_path, "_pitch_praat.txt", times, freqs)
+    if save_txt:
+        _save_pitch_txt(wav_path, "_pitch_praat.txt", times, freqs)
     return times, freqs
+
+
+def extract_pitch_with_praat_adaptive(
+    wav_path,
+    fmin=50.0,
+    fmax=1500.0,
+    time_step=0.005,
+    floor_factor=0.75,
+    min_valid_points=20,
+    return_info=False,
+):
+    """Two-pass Praat extraction with a conservative adaptive pitch floor.
+
+    The first pass uses the supplied pitch floor. A second pass is then run
+    with ``floor_factor * preliminary_median_f0`` when enough valid points are
+    available. The adaptive floor is never lower than the user/default floor
+    and is kept safely below the pitch ceiling.
+
+    This shortens Praat's autocorrelation window for sustained notes and
+    reduces temporal averaging of fast F0 modulation. If the second pass
+    yields too few valid frames, the first-pass contour is retained.
+
+    Research Mode can continue to call :func:`extract_pitch_with_praat`
+    directly when a manually selected fixed floor is required.
+    """
+    fmin = float(fmin)
+    fmax = float(fmax)
+    floor_factor = float(floor_factor)
+    min_valid_points = int(max(3, min_valid_points))
+
+    times_first, freqs_first = extract_pitch_with_praat(
+        wav_path,
+        fmin=fmin,
+        fmax=fmax,
+        time_step=time_step,
+        save_txt=False,
+    )
+
+    valid_first = freqs_first[np.isfinite(freqs_first) & (freqs_first > 0)]
+    preliminary_median = float(np.nanmedian(valid_first)) if valid_first.size else np.nan
+    info = {
+        "adaptive_used": False,
+        "preliminary_floor_hz": fmin,
+        "final_floor_hz": fmin,
+        "preliminary_median_f0_hz": preliminary_median,
+    }
+
+    if valid_first.size < min_valid_points or not (0.0 < floor_factor < 1.0):
+        _save_pitch_txt(wav_path, "_pitch_praat.txt", times_first, freqs_first)
+        return (times_first, freqs_first, info) if return_info else (times_first, freqs_first)
+
+    adaptive_floor = max(fmin, floor_factor * preliminary_median)
+    adaptive_floor = min(adaptive_floor, 0.90 * fmax)
+
+    if not np.isfinite(adaptive_floor) or adaptive_floor <= fmin * 1.01:
+        _save_pitch_txt(wav_path, "_pitch_praat.txt", times_first, freqs_first)
+        return (times_first, freqs_first, info) if return_info else (times_first, freqs_first)
+
+    try:
+        times_second, freqs_second = extract_pitch_with_praat(
+            wav_path,
+            fmin=adaptive_floor,
+            fmax=fmax,
+            time_step=time_step,
+            save_txt=False,
+        )
+        valid_second = int(np.sum(np.isfinite(freqs_second) & (freqs_second > 0)))
+        required_second = max(min_valid_points, int(np.ceil(0.50 * valid_first.size)))
+
+        if valid_second >= required_second:
+            info["adaptive_used"] = True
+            info["final_floor_hz"] = float(adaptive_floor)
+            _save_pitch_txt(wav_path, "_pitch_praat.txt", times_second, freqs_second)
+            return (times_second, freqs_second, info) if return_info else (times_second, freqs_second)
+    except Exception:
+        pass
+
+    _save_pitch_txt(wav_path, "_pitch_praat.txt", times_first, freqs_first)
+    return (times_first, freqs_first, info) if return_info else (times_first, freqs_first)
 
 
 def extract_pitch_with_yin(
