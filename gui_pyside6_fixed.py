@@ -164,7 +164,7 @@ from vibrato_advanced_options import (
     ADVANCED_CREDITS_ADDITION,
 )
 
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.1.0"
 
 UI_BG = "#09111f"
 UI_PANEL = "#0f1b2d"

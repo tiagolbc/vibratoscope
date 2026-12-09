@@ -11,7 +11,7 @@ from gui_pyside6_fixed import VibratoGUI
 from splash import show_splash, choose_app_mode
 
 
-APP_ID = "VibratoScope.2.0.2"
+APP_ID = "VibratoScope.2.1.0"
 APP_ICON_NAME = "logo.ico"
 
 
