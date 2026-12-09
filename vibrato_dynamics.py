@@ -1601,14 +1601,19 @@ def extract_vibrato_dynamics(
     savgol_rate_for_slips = None
     if bool(opts.get("period_synchronous_tracks", False)):
         savgol_rate_for_slips = dynamic_rate.copy()
-        finite_rate = rate_raw[np.isfinite(rate_raw)]
-        n_period = int(round(fs / float(np.median(finite_rate)))) if finite_rate.size and np.median(finite_rate) > 0 else 0
+        finite_rate = rate_raw[valid & np.isfinite(rate_raw)]
+        finite_rate = finite_rate[finite_rate > 0]
+        n_period = 0
+        if finite_rate.size >= 5:
+            median_rate = float(np.median(finite_rate))
+            if np.isfinite(median_rate) and median_rate > 0:
+                n_period = max(3, int(round(fs / median_rate)))
         if n_period >= 3:
             def _period_mean(x):
                 x = _nan_interp_1d(np.asarray(x, dtype=float))
                 half = n_period // 2
                 xp = np.pad(x, (half, n_period - 1 - half), mode="edge")
-                return np.convolve(xp, np.ones(n_period) / n_period, mode="valid")
+                return np.convolve(xp, np.ones(n_period) / n_period, mode="valid")[: len(x)]
             dynamic_rate = _period_mean(rate_raw)
             dynamic_extent = _period_mean(extent_for_smoothing)
 
