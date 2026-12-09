@@ -1584,8 +1584,9 @@ class VibratoGUI(QMainWindow):
         logo_layout.setSpacing(8)
         logo_label = QLabel()
         logo_label.setAlignment(Qt.AlignCenter)
-        if os.path.exists("logo.png"):
-            pix = QPixmap("logo.png")
+        logo_file = self._resource_path("logo.png")
+        if os.path.exists(logo_file):
+            pix = QPixmap(logo_file)
             if not pix.isNull():
                 logo_label.setPixmap(pix.scaled(120, 120, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             else:
@@ -2026,19 +2027,30 @@ class VibratoGUI(QMainWindow):
         """
         Apply the application icon to the main window.
         """
-        icon_path = self._resource_path("logo.ico")
+        icon = self._app_icon()
+        if not icon.isNull():
+            self.setWindowIcon(icon)
 
-        if os.path.exists(icon_path):
-            self.setWindowIcon(QIcon(icon_path))
+    def _app_icon(self):
+        """
+        Application icon. PNG is read by QtGui without an image-format plugin,
+        so it is loaded first; the ICO is added for the small Windows sizes.
+        """
+        icon = QIcon()
+        for name in ("logo.png", "logo.ico"):
+            path = self._resource_path(name)
+            if os.path.exists(path):
+                icon.addFile(path)
+        return icon
 
     def _apply_dialog_icon(self, dialog):
         """
         Apply the app icon to dialogs.
         """
         try:
-            icon_path = self._resource_path("logo.ico")
-            if os.path.exists(icon_path):
-                dialog.setWindowIcon(QIcon(icon_path))
+            icon = self._app_icon()
+            if not icon.isNull():
+                dialog.setWindowIcon(icon)
         except Exception:
             pass
 
