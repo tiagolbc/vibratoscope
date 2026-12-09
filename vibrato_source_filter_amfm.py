@@ -291,12 +291,16 @@ def _compute_stft_magnitude(audio_signal: np.ndarray, sr: float, options: Dict[s
     hop = max(1, int(round(sr * step_ms / 1000.0)))
     noverlap = max(0, nperseg - hop)
 
+    # 2.1.0: zero-padding (4x) for a finer frequency grid; harmonic
+    # amplitudes are then read at the interpolated spectral peak.
+    nfft = int(options.get("nfft_factor", 4)) * nperseg
     freqs, times, Zxx = stft(
         y,
         fs=sr,
         window="hann",
         nperseg=nperseg,
         noverlap=noverlap,
+        nfft=nfft,
         boundary=None,
         padded=False,
     )
@@ -322,18 +326,36 @@ def _track_harmonic_amplitudes(
     amp_db = np.full((frame_times.size, harmonics.size), np.nan, dtype=float)
     harm_freq = np.full_like(amp_db, np.nan)
 
+    # 2.1.0: each harmonic amplitude is the quadratically interpolated
+    # log-magnitude peak (Smith and Serra, 1987) within +/-25 % of f0 of the
+    # expected harmonic frequency. The 2.0.x linear interpolation of the
+    # magnitude at h x f0 varied with the position of the harmonic between
+    # bins, so FM alone produced spurious harmonic-specific AM (about
+    # 0.4 dB SD for a flat-spectrum tone without any AM).
+    df = float(freqs[1] - freqs[0]) if freqs.size > 1 else 1.0
+    log_mag = 20.0 * np.log10(mag + 1e-12)
     for i, f0 in enumerate(f0_frames):
         if not np.isfinite(f0) or f0 <= 0:
             continue
-        spectrum = mag[:, i]
+        spectrum_db = log_mag[:, i]
+        half = max(1, int(round(0.25 * f0 / df)))
         for j, h in enumerate(harmonics):
             hf = h * f0
             if hf <= 0 or hf > max_freq or hf > freqs[-1]:
                 continue
-            val = np.interp(hf, freqs, spectrum, left=np.nan, right=np.nan)
-            if np.isfinite(val) and val > 0:
-                amp_db[i, j] = max(db_floor, 20.0 * np.log10(val + 1e-12))
-                harm_freq[i, j] = hf
+            k0 = int(round(hf / df))
+            lo, hi = max(1, k0 - half), min(freqs.size - 2, k0 + half)
+            if hi <= lo:
+                continue
+            k = lo + int(np.argmax(spectrum_db[lo:hi + 1]))
+            a, b, c = spectrum_db[k - 1], spectrum_db[k], spectrum_db[k + 1]
+            den = a - 2.0 * b + c
+            p = 0.5 * (a - c) / den if den < 0 else 0.0
+            p = float(np.clip(p, -0.5, 0.5))
+            peak_db = b - 0.25 * (a - c) * p
+            if np.isfinite(peak_db):
+                amp_db[i, j] = max(db_floor, float(peak_db))
+                harm_freq[i, j] = (k + p) * df
 
     return frame_times, harmonics, harm_freq, amp_db
 
@@ -365,33 +387,29 @@ def _predict_filter_am_from_harmonics(
     if np.sum(valid) < max(10, int(options.get("min_valid_harmonics", 3))):
         return np.full_like(A, np.nan), np.array([], dtype=float), np.array([], dtype=float)
 
-    f_samples = F[valid]
-    a_samples = A[valid]
-
-    # Build a robust spectral-envelope curve by binning harmonic samples.
-    n_bins = int(np.clip(np.sqrt(f_samples.size) * 2, 20, 120))
-    f_min = float(np.nanmin(f_samples))
-    f_max = float(np.nanmax(f_samples))
-    if f_max <= f_min:
+    # 2.1.0: the spectral envelope is sampled once per harmonic, at the
+    # harmonic's mean frequency and mean level, and its slope (dB/Hz) is
+    # taken between neighbouring harmonics. The 2.0.x envelope binned all
+    # harmonic samples on a fine frequency grid; bins between harmonics were
+    # empty, so the envelope was a staircase whose slope at each harmonic
+    # was close to zero and the predicted filter AM was nearly null (for a
+    # single resonance at 700 Hz it explained 1-2 % of the observed AM
+    # variance). The envelope is resolved only at multiples of f0, so a
+    # resonance narrower than the harmonic spacing is not represented.
+    h_freq = np.full(A.shape[1], np.nan)
+    h_amp = np.full(A.shape[1], np.nan)
+    for j in range(A.shape[1]):
+        vj = np.isfinite(F[:, j]) & np.isfinite(A[:, j])
+        if np.sum(vj) >= 3:
+            h_freq[j] = float(np.mean(F[vj, j]))
+            h_amp[j] = float(np.mean(A[vj, j]))
+    ok_h = np.isfinite(h_freq) & np.isfinite(h_amp)
+    if np.sum(ok_h) < 4:
         return np.full_like(A, np.nan), np.array([], dtype=float), np.array([], dtype=float)
-
-    bins = np.linspace(f_min, f_max, n_bins + 1)
-    centers = 0.5 * (bins[:-1] + bins[1:])
-    env = np.full(n_bins, np.nan, dtype=float)
-
-    for k in range(n_bins):
-        mask = (f_samples >= bins[k]) & (f_samples < bins[k + 1])
-        if np.sum(mask) >= 2:
-            env[k] = float(np.nanmedian(a_samples[mask]))
-
-    env = _moving_average_nan(env, int(options.get("envelope_smoothing_frames", 9)))
-    ok = np.isfinite(centers) & np.isfinite(env)
-    if np.sum(ok) < 4:
-        return np.full_like(A, np.nan), centers, env
-
-    # Envelope derivative in dB/Hz.
-    env_fill = _nan_interp_1d(env)
-    slope = np.gradient(env_fill, centers)
+    order_h = np.argsort(h_freq[ok_h])
+    centers = h_freq[ok_h][order_h]
+    env = h_amp[ok_h][order_h]
+    slope = np.gradient(env, centers)
 
     # Reference f0 is the median f0 of the analyzed excerpt.
     f0_ref = float(np.nanmedian(f0_frames[np.isfinite(f0_frames) & (f0_frames > 0)])) if np.any(np.isfinite(f0_frames) & (f0_frames > 0)) else np.nan
@@ -541,34 +559,64 @@ def _phase_locking_value(x: np.ndarray, y: np.ndarray) -> float:
         return np.nan
 
 
-def _lag_by_xcorr(x: np.ndarray, y: np.ndarray, fs: float, max_lag_s: float) -> float:
-    x = _as_float_array(x)
-    y = _as_float_array(y)
-    n = min(x.size, y.size)
-    if n < 10:
+def _dominant_rate_hz(x, fs, low=2.0, high=15.0):
+    """Frequency of the largest spectral peak of x between low and high Hz."""
+    x = np.asarray(x, dtype=float)
+    x = x[np.isfinite(x)]
+    if x.size < 16 or not np.isfinite(fs) or fs <= 0:
         return np.nan
-    x = x[:n]
-    y = y[:n]
-    valid = np.isfinite(x) & np.isfinite(y)
-    if np.sum(valid) < 10:
+    x = x - np.mean(x)
+    n = int(2 ** np.ceil(np.log2(8 * x.size)))
+    spec = np.abs(np.fft.rfft(x * np.hanning(x.size), n=n))
+    f = np.fft.rfftfreq(n, d=1.0 / fs)
+    band = (f >= low) & (f <= high)
+    if not np.any(band):
         return np.nan
-    xv = x[valid]
-    yv = y[valid]
-    xv = (xv - np.nanmean(xv)) / (np.nanstd(xv) + 1e-12)
-    yv = (yv - np.nanmean(yv)) / (np.nanstd(yv) + 1e-12)
-    corr = np.correlate(xv, yv, mode="full")
-    lags = np.arange(-len(xv) + 1, len(xv), dtype=float) / float(fs)
-    keep = np.abs(lags) <= float(max_lag_s)
-    if not np.any(keep):
+    return float(f[band][np.argmax(spec[band])])
+
+
+def am_lag_after_fm_s(fm, am, fs, max_lag_s=0.25):
+    """Time by which the AM component lags the FM component (seconds).
+
+    VibratoScope 2.1.0 convention: positive values mean that AM follows FM.
+    The cross-correlation is computed on the time-aligned series, with
+    missing samples contributing zero (2.0.x removed missing samples
+    before correlating, which shifted the two series against each other
+    whenever a gap occurred). Because a periodic modulation repeats every
+    period, the lag is searched within +/- half the dominant FM period (and
+    within +/- max_lag_s), so the result lies in one unambiguous interval.
+    """
+    fm = np.asarray(fm, dtype=float)
+    am = np.asarray(am, dtype=float)
+    n = min(fm.size, am.size)
+    fm, am = fm[:n], am[:n]
+    valid = np.isfinite(fm) & np.isfinite(am)
+    if np.sum(valid) < 10 or not np.isfinite(fs) or fs <= 0:
         return np.nan
-    idx = np.argmax(corr[keep])
-    return float(lags[keep][idx])
+    x = np.where(valid, fm, np.nan)
+    y = np.where(valid, am, np.nan)
+    x = np.where(valid, (x - np.nanmean(x)) / (np.nanstd(x) + 1e-12), 0.0)
+    y = np.where(valid, (y - np.nanmean(y)) / (np.nanstd(y) + 1e-12), 0.0)
+    rate = _dominant_rate_hz(np.where(valid, fm, np.nan), fs)
+    limit = float(max_lag_s)
+    if np.isfinite(rate) and rate > 0:
+        limit = min(limit, 0.5 / rate)
+    kmax = max(1, int(np.floor(limit * fs)))
+    best_k, best_c = 0, -np.inf
+    for k in range(-kmax, kmax + 1):
+        if k >= 0:
+            c = np.sum(x[:n - k] * y[k:])
+        else:
+            c = np.sum(x[-k:] * y[:n + k])
+        if c > best_c:
+            best_c, best_k = c, k
+    return float(best_k / fs)
 
 
 def _coupling_metrics(fm: np.ndarray, am: np.ndarray, fs: float, max_lag_s: float) -> Tuple[float, float, float]:
     return (
         _safe_corr(fm, am),
-        _lag_by_xcorr(fm, am, fs=fs, max_lag_s=max_lag_s),
+        am_lag_after_fm_s(fm, am, fs=fs, max_lag_s=max_lag_s),
         _phase_locking_value(fm, am),
     )
 

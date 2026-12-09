@@ -94,6 +94,12 @@ VIBRATO_DYNAMICS_DEFAULTS: Dict[str, float | str | bool] = {
     "dynamic_extent_gain_floor": 0.15,
     "rate_savgol_ms": 161.0,
     "rate_savgol_polyorder": 2,
+    "cycle_synchronous_smoothing": True,
+    # Core FM verification candidate definition (off by default; see
+    # DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS and the GUI corefm_definition).
+    "period_synchronous_tracks": False,
+    "stable_stats_exclude_edge_guard": True,
+    "rfc_within_cycle": True,
 
     # Onset / stability thresholds
     "emergence_ratio": 0.20,
@@ -124,7 +130,7 @@ VIBRATO_DYNAMICS_DEFAULTS: Dict[str, float | str | bool] = {
     "initial_polarity_window_s": 0.08,
     "phase_active_energy_threshold": 0.20,
     "phase_slip_rate_deviation_hz": 2.0,
-    "phase_slip_relative_deviation": 0.50,
+    "phase_slip_relative_deviation": 0.40,
 
     # Phase-dynamic continuity combines phase-slip behavior with dynamic
     # stability and fragmentation. This avoids implying that "phase continuity"
@@ -139,6 +145,20 @@ VIBRATO_DYNAMICS_DEFAULTS: Dict[str, float | str | bool] = {
 
     # Feedback behavior
     "feedback_style": "pedagogical",  # pedagogical | technical
+}
+
+
+# Options that reproduce the VibratoScope 2.0.3 dynamics definitions.  The
+# published Core FM index (2.0.3, Zenodo 10.5281/zenodo.23670255) is computed
+# by the integrated-regularity layer from a dynamics result; to keep that index
+# unchanged, the GUI computes the integrated layer from a dynamics run with
+# these options, while the Dynamics_* outputs use the 2.1.0 corrections.
+DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS: Dict[str, float | str | bool] = {
+    "period_synchronous_tracks": False,
+    "cycle_synchronous_smoothing": False,
+    "stable_stats_exclude_edge_guard": False,
+    "rfc_within_cycle": False,
+    "phase_slip_relative_deviation": 0.50,
 }
 
 
@@ -616,18 +636,37 @@ def _butter_filter(
 
 
 def _normalize_01(x: np.ndarray) -> np.ndarray:
-    """Normalize to 0-1 range with NaN safety."""
+    """
+    Normalize a non-negative modulation envelope to 0-1 robustly.
+
+    The previous min-max normalization used the absolute maximum of the
+    dynamic-extent track. Short boundary transients could therefore dominate
+    the scale and push an otherwise constant interior vibrato below the active
+    threshold used by the stable-state detector.
+
+    A robust upper reference (75th percentile) keeps the stable interior near
+    1.0 while still allowing genuine low-amplitude onset/release regions to
+    remain below the activity threshold. Values above the reference are clipped
+    to 1.0, so isolated edge overshoots cannot rescale the whole excerpt.
+    """
     x = _as_float_array(x)
     out = np.full_like(x, np.nan, dtype=float)
     valid = np.isfinite(x)
     if not np.any(valid):
         return out
-    xmin = np.nanmin(x[valid])
-    xmax = np.nanmax(x[valid])
-    if xmax <= xmin:
+
+    x_valid = np.maximum(x[valid], 0.0)
+    reference = float(np.nanpercentile(x_valid, 75.0))
+
+    if not np.isfinite(reference) or reference <= np.finfo(float).eps:
+        reference = float(np.nanmedian(x_valid))
+    if not np.isfinite(reference) or reference <= np.finfo(float).eps:
+        reference = float(np.nanmax(x_valid))
+    if not np.isfinite(reference) or reference <= np.finfo(float).eps:
         out[valid] = 0.0
         return out
-    out[valid] = (x[valid] - xmin) / (xmax - xmin)
+
+    out[valid] = np.clip(x_valid / reference, 0.0, 1.0)
     return out
 
 
@@ -1419,6 +1458,47 @@ def _dynamic_extent_preprocessing_gain(
     return np.clip(gain, floor, np.inf)
 
 
+def _cycle_period_samples(rate_raw: np.ndarray, valid: np.ndarray, fs: float, opts) -> int:
+    """Samples in one vibrato period, from the median instantaneous rate of
+    the central half of the excerpt (the edges carry analytic-signal
+    transients)."""
+    r = np.asarray(rate_raw, dtype=float)
+    n = r.size
+    core = r[n // 4: n - n // 4]
+    core_valid = np.asarray(valid, dtype=bool)[n // 4: n - n // 4]
+    low = float(opts["bandpass_low_hz"])
+    high = float(opts["bandpass_high_hz"])
+    core = core[core_valid & np.isfinite(core) & (core >= low) & (core <= high)]
+    if core.size < 3:
+        return 0
+    rate = float(np.median(core))
+    return int(round(fs / rate)) if rate > 0 else 0
+
+
+def _nan_moving_average(x: np.ndarray, window: int) -> np.ndarray:
+    """Centred moving average that ignores NaN samples; the window shrinks
+    symmetrically at the edges."""
+    x = np.asarray(x, dtype=float)
+    finite = np.isfinite(x)
+    filled = np.where(finite, x, 0.0)
+    c = np.concatenate([[0.0], np.cumsum(filled)])
+    k = np.concatenate([[0], np.cumsum(finite.astype(int))])
+    n = x.size
+    half_lo = window // 2
+    half_hi = window - half_lo
+    idx = np.arange(n)
+    half = np.minimum(np.minimum(idx, n - 1 - idx), half_lo)
+    lo = idx - half
+    hi = np.minimum(n, idx + np.where(half < half_lo, half + 1, half_hi))
+    if window % 2 == 1:
+        hi = idx + half + 1
+    total = c[hi] - c[lo]
+    count = k[hi] - k[lo]
+    out = np.where(count > 0, total / np.maximum(count, 1), np.nan)
+    out[~finite] = np.nan
+    return out
+
+
 # -----------------------------------------------------------------------------
 # Core dynamics extraction
 # -----------------------------------------------------------------------------
@@ -1514,10 +1594,57 @@ def extract_vibrato_dynamics(
         extent_for_smoothing, extent_window, int(opts["extent_savgol_polyorder"])
     )
 
+    # Core FM verification (2026-12): optional period-synchronous tracks.
+    # dynamic_rate and dynamic_extent become centred one-period moving
+    # averages of the raw analytic rate and gain-corrected envelope (edge
+    # padded).  The Savitzky-Golay rate is kept for phase-slip continuity.
+    savgol_rate_for_slips = None
+    if bool(opts.get("period_synchronous_tracks", False)):
+        savgol_rate_for_slips = dynamic_rate.copy()
+        finite_rate = rate_raw[valid & np.isfinite(rate_raw)]
+        finite_rate = finite_rate[finite_rate > 0]
+        n_period = 0
+        if finite_rate.size >= 5:
+            median_rate = float(np.median(finite_rate))
+            if np.isfinite(median_rate) and median_rate > 0:
+                n_period = max(3, int(round(fs / median_rate)))
+        if n_period >= 3:
+            def _period_mean(x):
+                x = _nan_interp_1d(np.asarray(x, dtype=float))
+                half = n_period // 2
+                xp = np.pad(x, (half, n_period - 1 - half), mode="edge")
+                return np.convolve(xp, np.ones(n_period) / n_period, mode="valid")[: len(x)]
+            dynamic_rate = _period_mean(rate_raw)
+            dynamic_extent = _period_mean(extent_for_smoothing)
+
+    # 2.1.0: cycle-synchronous smoothing.  For a non-sinusoidal (periodic but
+    # asymmetric) vibrato waveform, the analytic-signal envelope and
+    # instantaneous frequency oscillate at the vibrato rate itself; the
+    # Savitzky-Golay passband retains part of that ripple, which was
+    # reported as rate/extent instability.  A centred moving average of one
+    # vibrato period removes ripple at the vibrato rate and its harmonics
+    # while leaving the mean rate and extent unchanged.
+    if bool(opts.get("cycle_synchronous_smoothing", True)) and not bool(opts.get("period_synchronous_tracks", False)):
+        period_samples = _cycle_period_samples(rate_raw, valid, fs, opts)
+        if period_samples >= 3:
+            dynamic_rate = _nan_moving_average(dynamic_rate, period_samples)
+            dynamic_extent = _nan_moving_average(dynamic_extent, period_samples)
+
     # RFC is defined here as the instantaneous rate of frequency change of the
     # de-drifted vibrato component, expressed in cents/s.
     rfc_raw = np.gradient(vib_fill, 1.0 / fs)
-    dynamic_rfc = _safe_savgol(rfc_raw, rate_window, int(opts["rate_savgol_polyorder"]))
+    if bool(opts.get("rfc_within_cycle", True)):
+        # 2.1.0: RFC is an intra-cycle quantity.  The former smoothing with
+        # the rate window (161 ms, about one vibrato period) attenuated it by
+        # about 20% at 5.5 Hz.  The vibrato component is already smoothed by
+        # the band-pass and post-band-pass filters, so only their known gain
+        # at the local vibrato rate is compensated here.
+        if bool(opts.get("correct_dynamic_extent_filter_gain", True)):
+            dynamic_rfc = rfc_raw / extent_gain
+        else:
+            dynamic_rfc = rfc_raw.copy()
+    else:
+        dynamic_rfc = _safe_savgol(rfc_raw, rate_window, int(opts["rate_savgol_polyorder"]))
     dynamic_abs_rfc = np.abs(dynamic_rfc)
 
     dynamic_extent[~valid] = np.nan
@@ -1531,6 +1658,9 @@ def extract_vibrato_dynamics(
     dynamic_rate[(dynamic_rate < low * 0.5) | (dynamic_rate > high * 1.5)] = np.nan
     dynamic_rfc[~np.isfinite(dynamic_rate)] = np.nan
     dynamic_abs_rfc[~np.isfinite(dynamic_rate)] = np.nan
+    if savgol_rate_for_slips is not None:
+        savgol_rate_for_slips[~valid] = np.nan
+        savgol_rate_for_slips[(savgol_rate_for_slips < low * 0.5) | (savgol_rate_for_slips > high * 1.5)] = np.nan
 
     # 6) Modulation energy is based on a normalized dynamic extent envelope.
     modulation_energy = _normalize_01(dynamic_extent)
@@ -1569,16 +1699,11 @@ def extract_vibrato_dynamics(
 
         coupling_r = _pearsonr_safe(vibrato_component, amplitude_component_db)
 
-        # Estimate a rough lag using cross-correlation on valid / z-scored data.
-        valid_xy = np.isfinite(vibrato_component) & np.isfinite(amplitude_component_db)
-        if np.sum(valid_xy) >= 10:
-            xv = vibrato_component[valid_xy]
-            yv = amplitude_component_db[valid_xy]
-            xv = (xv - np.mean(xv)) / (np.std(xv, ddof=0) + 1e-12)
-            yv = (yv - np.mean(yv)) / (np.std(yv, ddof=0) + 1e-12)
-            xcorr = np.correlate(xv, yv, mode="full")
-            lag_idx = int(np.argmax(xcorr) - (len(xv) - 1))
-            coupling_lag_s = lag_idx / fs
+        # Lag of the AM component after the FM component (2.1.0 convention:
+        # positive = AM follows FM; searched within half a vibrato period on
+        # time-aligned series; see am_lag_after_fm_s).
+        from vibrato_source_filter_amfm import am_lag_after_fm_s
+        coupling_lag_s = am_lag_after_fm_s(vibrato_component, amplitude_component_db, fs, max_lag_s=0.25)
 
         if np.isfinite(coupling_r):
             coupling_label = _label_fmam_correlation(coupling_r)
@@ -1591,6 +1716,7 @@ def extract_vibrato_dynamics(
         "vibrato_component_cents": vibrato_component,
         "dynamic_extent_cents": dynamic_extent,
         "dynamic_rate_hz": dynamic_rate,
+        "savgol_rate_for_slips_hz": savgol_rate_for_slips,
         "dynamic_rfc_cents_per_s": dynamic_rfc,
         "dynamic_abs_rfc_cents_per_s": dynamic_abs_rfc,
         "modulation_energy": modulation_energy,
@@ -2022,10 +2148,20 @@ def _compute_stability_index(
     Higher values mean the vibrato is more stable in its steady state and less
     fragmented over the excerpt.
     """
-    cv_rate_term = 1.0 - np.clip(stable_cv_rate_percent / 20.0, 0.0, 1.0) if np.isfinite(stable_cv_rate_percent) else 0.0
-    cv_extent_term = 1.0 - np.clip(stable_cv_extent_percent / 35.0, 0.0, 1.0) if np.isfinite(stable_cv_extent_percent) else 0.0
-    frag_term = 1.0 - np.clip(fragmentation_index / 100.0, 0.0, 1.0) if np.isfinite(fragmentation_index) else 0.0
-    return float(np.clip((0.40 * cv_rate_term + 0.35 * cv_extent_term + 0.25 * frag_term) * 100.0, 0.0, 100.0))
+    # VibratoScope 2.1.0: a missing term is omitted and the remaining weights
+    # are renormalized, as in the integrated layer.  It previously counted as
+    # the worst possible value (0).
+    terms = [
+        (1.0 - np.clip(stable_cv_rate_percent / 20.0, 0.0, 1.0), 0.40, stable_cv_rate_percent),
+        (1.0 - np.clip(stable_cv_extent_percent / 35.0, 0.0, 1.0), 0.35, stable_cv_extent_percent),
+        (1.0 - np.clip(fragmentation_index / 100.0, 0.0, 1.0), 0.25, fragmentation_index),
+    ]
+    used = [(value, weight) for value, weight, source in terms if np.isfinite(source)]
+    if not used:
+        return np.nan
+    total_weight = sum(weight for _, weight in used)
+    score = sum(value * weight for value, weight in used) / total_weight
+    return float(np.clip(score * 100.0, 0.0, 100.0))
 
 
 def _compute_drift_rate(times_uniform: np.ndarray, reference_pitch_hz: np.ndarray) -> float:
@@ -2412,15 +2548,26 @@ def analyze_vibrato_dynamics(
     # Stable-region summary metrics.
     if steady_run is not None:
         s0, s1 = steady_run
-        stable_extent = extent[s0:s1 + 1]
-        stable_rate = rate[s0:s1 + 1]
-        stable_rfc = rfc[s0:s1 + 1]
-        stable_abs_rfc = abs_rfc[s0:s1 + 1]
+        stats_mask = np.zeros(len(t), dtype=bool)
+        stats_mask[s0:s1 + 1] = True
     else:
-        stable_extent = extent[stable_mask]
-        stable_rate = rate[stable_mask]
-        stable_rfc = rfc[stable_mask]
-        stable_abs_rfc = abs_rfc[stable_mask]
+        stats_mask = np.asarray(stable_mask, dtype=bool).copy()
+    # 2.1.0: the analytic-signal envelope and phase carry transients within
+    # roughly two vibrato cycles of the excerpt edges.  Those samples are
+    # already distrusted for onset/release detection (edge guard); they are
+    # now also left out of the stable-region summary statistics whenever
+    # enough interior samples remain.
+    if bool(opts.get("stable_stats_exclude_edge_guard", True)):
+        interior = np.zeros(len(t), dtype=bool)
+        if len(t) > 2 * edge_guard_samples:
+            interior[edge_guard_samples:len(t) - edge_guard_samples] = True
+        min_keep = max(3, int(round(float(opts["min_stable_duration_s"]) * fs)))
+        if np.sum(stats_mask & interior) >= min_keep:
+            stats_mask &= interior
+    stable_extent = extent[stats_mask]
+    stable_rate = rate[stats_mask]
+    stable_rfc = rfc[stats_mask]
+    stable_abs_rfc = abs_rfc[stats_mask]
 
     stable_mean_rate = float(np.nanmean(stable_rate)) if np.any(np.isfinite(stable_rate)) else np.nan
     stable_mean_extent = float(np.nanmean(stable_extent)) if np.any(np.isfinite(stable_extent)) else np.nan
@@ -2470,10 +2617,37 @@ def analyze_vibrato_dynamics(
         active_energy_threshold=float(opts["phase_active_energy_threshold"]),
     )
 
+    # 2.1.0: for a periodic non-sinusoidal waveform the raw instantaneous
+    # rate oscillates within every cycle, which the slip detector counted as
+    # phase discontinuity.  A one-period average of the raw rate keeps the
+    # phase advance of each cycle (a slip still changes it) but removes the
+    # within-cycle ripple caused by waveform shape.
+    # The reference for slip detection is then a running median of that
+    # cycle-averaged rate over five periods, which follows gradual rate
+    # change but not an isolated slip.  A half-cycle slip raises the
+    # one-period mean rate by 50%, hence the 0.40 relative default.
+    raw_rate_for_slips = dyn["instantaneous_rate_raw_hz"]
+    slip_reference_rate = rate
+    if dyn.get("savgol_rate_for_slips_hz") is not None:
+        # period_synchronous_tracks: phase-slip continuity as in 2.0.3.
+        slip_reference_rate = dyn["savgol_rate_for_slips_hz"]
+    elif bool(opts.get("cycle_synchronous_smoothing", True)):
+        valid_raw = np.isfinite(raw_rate_for_slips)
+        period_samples = _cycle_period_samples(raw_rate_for_slips, valid_raw, fs, opts)
+        if period_samples >= 3:
+            raw_rate_for_slips = _nan_moving_average(raw_rate_for_slips, period_samples)
+            median_window = 5 * period_samples + (1 - (5 * period_samples) % 2)
+            slip_reference_rate = _rolling_nanmedian(raw_rate_for_slips, median_window)
+            # Analytic-signal edge transients are not phase slips.
+            if len(raw_rate_for_slips) > 2 * edge_guard_samples:
+                raw_rate_for_slips = raw_rate_for_slips.copy()
+                raw_rate_for_slips[:edge_guard_samples] = np.nan
+                raw_rate_for_slips[len(raw_rate_for_slips) - edge_guard_samples:] = np.nan
+
     phase_continuity_metrics = _compute_phase_continuity_metrics(
         phase_unwrapped_rad=dyn["vibrato_phase_rad"],
-        instantaneous_rate_raw_hz=dyn["instantaneous_rate_raw_hz"],
-        dynamic_rate_hz=rate,
+        instantaneous_rate_raw_hz=raw_rate_for_slips,
+        dynamic_rate_hz=slip_reference_rate,
         modulation_energy=energy,
         times_uniform=t,
         fs=fs,
@@ -2667,6 +2841,17 @@ def analyze_vibrato_dynamics(
 
 def dynamics_result_to_dict(result: VibratoDynamicsResult) -> Dict[str, float | str | bool]:
     """Flatten a dynamics result to a CSV-friendly dictionary."""
+    stable_mask = np.asarray(result.stable_mask, dtype=bool)
+    dynamic_rate = np.asarray(result.dynamic_rate_hz, dtype=float)
+    dynamic_extent = np.asarray(result.dynamic_extent_cents, dtype=float)
+    valid_dynamic = np.isfinite(dynamic_rate) & np.isfinite(dynamic_extent)
+    n_valid_dynamic = int(np.sum(valid_dynamic))
+    stable_core_ratio = (
+        float(np.sum(stable_mask & valid_dynamic) / n_valid_dynamic)
+        if n_valid_dynamic > 0 and stable_mask.size == valid_dynamic.size
+        else np.nan
+    )
+
     return {
         "Dynamics_ExcerptKind": result.excerpt_kind,
         "Dynamics_OnsetPresent": result.onset_present,
@@ -2690,6 +2875,7 @@ def dynamics_result_to_dict(result: VibratoDynamicsResult) -> Dict[str, float | 
         "Dynamics_DriftRate_cents_per_s": result.drift_rate_cents_per_s,
         "Dynamics_FragmentationIndex": result.fragmentation_index,
         "Dynamics_StabilityIndex": result.stability_index,
+        "Dynamics_StableCoreRatio": stable_core_ratio,
         "Dynamics_DynamicRangeExtent_cents": result.dynamic_range_extent_cents,
         "Dynamics_DynamicRangeRate_Hz": result.dynamic_range_rate_hz,
         "Dynamics_StableMeanAbsRFC_cents_per_s": result.stable_mean_abs_rfc_cents_per_s,

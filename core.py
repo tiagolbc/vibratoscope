@@ -1,10 +1,13 @@
 # core.py
 
+import warnings
+
 import numpy as np
 import pandas as pd
 from scipy.signal import find_peaks
 
 from utils import refine_extremum_parabolic, interpolate_local_quadratic
+from cycle_model import shape_adaptive_extrema
 
 ########################################
 # INTERNAL HELPERS
@@ -47,6 +50,7 @@ class _ExtremaIndexArray(np.ndarray):
         obj.extrema_kinds = None if extrema_kinds is None else tuple(extrema_kinds)
         obj.extent_source = str(extent_source)
         obj.subsample_refined = refined_times is not None
+        obj.cycle_model_info = None
         return obj
 
     def __array_finalize__(self, obj):
@@ -58,6 +62,7 @@ class _ExtremaIndexArray(np.ndarray):
         self.extrema_kinds = getattr(obj, "extrema_kinds", None)
         self.extent_source = getattr(obj, "extent_source", "raw")
         self.subsample_refined = getattr(obj, "subsample_refined", False)
+        self.cycle_model_info = getattr(obj, "cycle_model_info", None)
 
 
 def _nan_safe_moving_average(values, window_size=3):
@@ -177,6 +182,12 @@ def compute_middle_pitch_line_from_extrema(
         extrema_times = times_valid[idx_array]
         extrema_values = values[idx_array]
 
+    kinds = getattr(all_idx, "extrema_kinds", None)
+    if kinds is not None and len(kinds) == len(extrema_times):
+        kinds = np.asarray(kinds, dtype=object)
+    else:
+        kinds = _infer_extrema_kinds(extrema_values)
+
     finite_extrema = np.isfinite(extrema_times) & np.isfinite(extrema_values)
     if np.sum(finite_extrema) == 0:
         mean_val = np.nanmean(values) if np.any(np.isfinite(values)) else np.nan
@@ -184,31 +195,58 @@ def compute_middle_pitch_line_from_extrema(
 
     extrema_times = extrema_times[finite_extrema]
     extrema_values = extrema_values[finite_extrema]
+    kinds = kinds[finite_extrema]
 
     order = np.argsort(extrema_times)
     extrema_times = extrema_times[order]
     extrema_values = extrema_values[order]
+    kinds = kinds[order]
 
-    if window_size is None or int(window_size) <= 1:
-        baseline_extrema = np.full_like(extrema_values, np.nanmean(extrema_values), dtype=float)
-    else:
-        baseline_extrema = (
-            pd.Series(extrema_values)
-            .rolling(window=int(window_size), center=True, min_periods=1)
-            .mean()
-            .to_numpy(dtype=float)
-        )
+    # VibratoScope 2.1.0: the intended middle line is the mean of separately
+    # interpolated upper (peak) and lower (trough) envelopes.  The previous
+    # centred moving mean over an odd number of alternating extrema leaned
+    # toward the extremum type in the majority, which biased rHE by about
+    # -A/window (-18% with the default window of 5) even without drift.
+    # ``window_size`` is the number of extrema spanned by the smoothing; each
+    # envelope is smoothed over half that number of same-kind extrema.
+    peak_mask = kinds == "peak"
+    trough_mask = kinds == "trough"
+    if np.sum(peak_mask) == 0 or np.sum(trough_mask) == 0:
+        mean_val = float(np.nanmean(extrema_values))
+        return np.full_like(values, mean_val, dtype=float)
 
-    if len(extrema_times) == 1:
-        return np.full_like(values, baseline_extrema[0], dtype=float)
+    env_window = 1 if window_size is None else max(1, int(round(int(window_size) / 2.0)))
 
-    return np.interp(
-        times_valid,
-        extrema_times,
-        baseline_extrema,
-        left=baseline_extrema[0],
-        right=baseline_extrema[-1],
-    )
+    def _envelope(mask):
+        et = extrema_times[mask]
+        ev = extrema_values[mask]
+        if env_window > 1 and ev.size > 1:
+            ev = (
+                pd.Series(ev)
+                .rolling(window=env_window, center=True, min_periods=1)
+                .mean()
+                .to_numpy(dtype=float)
+            )
+        if et.size == 1:
+            return np.full_like(times_valid, ev[0], dtype=float)
+        return np.interp(times_valid, et, ev, left=ev[0], right=ev[-1])
+
+    return 0.5 * (_envelope(peak_mask) + _envelope(trough_mask))
+
+
+def _infer_extrema_kinds(extrema_values):
+    """Label an alternating extrema sequence as peaks and troughs."""
+    v = _as_float_array(extrema_values)
+    kinds = np.empty(v.size, dtype=object)
+    for i in range(v.size):
+        neighbours = []
+        if i > 0 and np.isfinite(v[i - 1]):
+            neighbours.append(v[i - 1])
+        if i + 1 < v.size and np.isfinite(v[i + 1]):
+            neighbours.append(v[i + 1])
+        ref = np.mean(neighbours) if neighbours else np.nanmean(v)
+        kinds[i] = "peak" if v[i] >= ref else "trough"
+    return kinds
 
 def compute_half_extents(times_valid, values, all_idx, extent_mode="hoe", rhe_window_size=5):
     """Compute half-extent from successive alternating extrema.
@@ -294,6 +332,7 @@ def detect_vibrato_cycles(
     extent_source="raw",
     rhe_window_size=5,
     min_cross_distance=None,
+    extremum_model="shape_adaptive",
 ):
     """Detect vibrato half-cycles and refine extrema to sub-sample timing.
 
@@ -301,6 +340,15 @@ def detect_vibrato_cycles(
     returned integer indices are retained for plotting, while a three-point
     parabolic interpolation estimates the actual extremum time between samples.
     Extent is measured from the requested source at those refined times.
+
+    extremum_model="shape_adaptive" (default since 2.1.0) applies the cycle
+    model of VibratoScope Web 0.9.9 (see cycle_model.py): extrema are
+    relocated on the raw contour with a quartic fit, raw times are used when
+    the complete cycles are asymmetric (median |amplitude or duration
+    asymmetry| > 5 % over >= 8 cycles), and half-cycles crossing an F0 gap
+    longer than 20 ms or with peak level <= trough level are rejected (their
+    extent is returned as NaN so that filter_vibrato_cycles drops them).
+    extremum_model="detection" reproduces the 2.0.x behaviour.
     """
     times = _as_float_array(times)
     cents_raw = _as_float_array(cents_raw)
@@ -324,6 +372,16 @@ def detect_vibrato_cycles(
 
     raw_fallback = np.where(np.isfinite(raw_valid), raw_valid, filt_valid)
     source = str(extent_source).strip().lower()
+    if source == "filtered":
+        # VibratoScope 2.1.0 audit: the zero-phase band-pass attenuates the
+        # contour near its cutoffs (about -10% at 8 Hz and -48% at 9 Hz for
+        # the default 3-9 Hz band), so filtered-source extents are biased.
+        warnings.warn(
+            "extent_source='filtered' underestimates extent near the band-pass "
+            "cutoffs; use 'raw' for research measurements.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     measure_signal = filt_valid.copy() if source == "filtered" else raw_fallback.copy()
     detection_signal = _nan_safe_moving_average(filt_valid, window_size=smoothing_window)
 
@@ -370,6 +428,22 @@ def detect_vibrato_cycles(
         for idx, tr in zip(integer_indices, refined_times)
     ], dtype=float)
 
+    model_info = None
+    pair_valid = None
+    model = str(extremum_model).strip().lower()
+    if model not in ("shape_adaptive", "detection"):
+        raise ValueError("extremum_model must be 'shape_adaptive' or 'detection'")
+    if model == "shape_adaptive" and source != "filtered":
+        res = shape_adaptive_extrema(
+            t_valid, raw_valid, integer_indices, kinds, refined_times, refined_raw_values
+        )
+        refined_times = res["times"]
+        refined_raw_values = np.where(np.isfinite(res["values"]), res["values"], np.nan)
+        refined_measure_values = refined_raw_values.copy()
+        pair_valid = res["pair_valid"]
+        model_info = {k: v for k, v in res.items() if k not in ("times", "values", "pair_valid")}
+        model_info["n_rejected_half_cycles"] = int(np.sum(~pair_valid))
+
     all_idx = _ExtremaIndexArray(
         integer_indices,
         refined_times=refined_times,
@@ -378,6 +452,7 @@ def detect_vibrato_cycles(
         extrema_kinds=kinds,
         extent_source=source,
     )
+    all_idx.cycle_model_info = model_info
 
     peaks = np.asarray([idx for idx, kind in alternating_extrema if kind == "peak"], dtype=int)
     troughs = np.asarray([idx for idx, kind in alternating_extrema if kind == "trough"], dtype=int)
@@ -388,6 +463,9 @@ def detect_vibrato_cycles(
         extent_mode=extent_mode,
         rhe_window_size=rhe_window_size,
     )
+    cycle_extents = np.asarray(cycle_extents, dtype=float)
+    if pair_valid is not None and len(pair_valid) == len(cycle_extents):
+        cycle_extents[~pair_valid] = np.nan
 
     return (
         peaks, troughs,
@@ -435,6 +513,10 @@ def compute_cycle_parameters(
     else:
         extrema_times = times_valid[idx_array]
         extrema_raw = raw_values[idx_array]
+
+    kinds_arr = getattr(all_idx, "extrema_kinds", None)
+    if kinds_arr is not None and len(kinds_arr) != len(idx_array):
+        kinds_arr = None
 
     extent_mode = str(extent_mode).strip().lower()
     middle_line = compute_middle_pitch_line_from_extrema(
@@ -496,6 +578,10 @@ def compute_cycle_parameters(
             "extrema_time_1_s": t1,
             "extrema_time_2_s": t2,
             "subsample_refined": bool(use_refined),
+            "extrema_value_1_cents": v1,
+            "extrema_value_2_cents": v2,
+            "extrema_kind_1": kinds_arr[i] if kinds_arr is not None else None,
+            "extrema_kind_2": kinds_arr[i + 1] if kinds_arr is not None else None,
         })
 
     return cycle_params
@@ -531,6 +617,65 @@ def filter_vibrato_cycles(
         filtered.append(cp)
 
     return filtered
+
+
+def exclude_edge_half_cycles(cycle_params, contour_times, contour_values, guard_periods=1.0, max_gap_s=0.05):
+    """Remove half-cycles that lie too close to a voicing or file boundary.
+
+    VibratoScope 2.1.0.  Zero-phase band-pass filtering cannot be evaluated
+    reliably within roughly one vibrato period of the start or end of a
+    continuous voiced segment: the filter has no signal on one side and the
+    first and last extrema are displaced.  A half-cycle is excluded when its
+    first extremum lies less than ``guard_periods`` vibrato periods after the
+    start of its voiced segment, or its second extremum less than that
+    before the end.  The vibrato period is the reciprocal of the median
+    half-cycle rate of the supplied cycles.
+
+    Returns
+    -------
+    kept : list of dict
+    n_excluded : int
+    """
+    cycle_params = list(cycle_params or [])
+    if not cycle_params or guard_periods is None or float(guard_periods) <= 0:
+        return cycle_params, 0
+
+    t = _as_float_array(contour_times)
+    v = _as_float_array(contour_values)
+    n = min(t.size, v.size)
+    t = t[:n]
+    v = v[:n]
+    valid = np.isfinite(t) & np.isfinite(v)
+    if np.sum(valid) < 2:
+        return cycle_params, 0
+
+    tv = t[valid]
+    breaks = np.where(np.diff(tv) > float(max_gap_s))[0]
+    starts = np.concatenate([[tv[0]], tv[breaks + 1]])
+    ends = np.concatenate([tv[breaks], [tv[-1]]])
+
+    rates = np.array([cp.get("vibrato_rate_hz", np.nan) for cp in cycle_params], dtype=float)
+    rates = rates[np.isfinite(rates) & (rates > 0)]
+    if rates.size == 0:
+        return cycle_params, 0
+    guard_s = float(guard_periods) / float(np.median(rates))
+
+    kept = []
+    for cp in cycle_params:
+        t1 = float(cp.get("extrema_time_1_s", np.nan))
+        t2 = float(cp.get("extrema_time_2_s", np.nan))
+        if not (np.isfinite(t1) and np.isfinite(t2)):
+            kept.append(cp)
+            continue
+        seg = np.where((starts <= t1 + 1e-9) & (ends >= t2 - 1e-9))[0]
+        if seg.size == 0:
+            continue
+        a = starts[seg[0]]
+        b = ends[seg[0]]
+        if (t1 - a) < guard_s or (b - t2) < guard_s:
+            continue
+        kept.append(cp)
+    return kept, len(cycle_params) - len(kept)
 
 
 def compute_jitter_metrics(periods):

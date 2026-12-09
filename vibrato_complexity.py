@@ -720,7 +720,8 @@ def _panel_stability_decomposition(ax, dyn, reg, integrated=None):
             ha="right", va="center", fontsize=8.3,
             color="#2a9d8f", fontweight="bold",
             transform=ax.transAxes)
-    ax.text(0.91, reg_y - 0.005, f"{_safe(reg_val, '.1f')} / 100",
+    # 2.1.0: report N/A instead of "0.0 / 100" when no regularity index exists.
+    ax.text(0.91, reg_y - 0.005, f"{_safe(reg_idx, '.1f')} / 100" if np.isfinite(reg_idx) else "N/A",
             ha="left", va="center", fontsize=8.3,
             color="#2a9d8f", fontweight="bold",
             transform=ax.transAxes)
@@ -783,12 +784,12 @@ def _panel_radar(ax, dyn, reg, integrated=None):
         ]
 
         values = [
-            _component_value(_get_float(integrated, "dynamic_stability_component", np.nan), 50.0) / 100.0,
-            _component_value(_get_float(integrated, "nonlinear_regularity_component", np.nan), 50.0) / 100.0,
-            _component_value(_get_float(integrated, "phase_continuity_component", np.nan), 50.0) / 100.0,
-            _component_value(_get_float(integrated, "excursion_balance_component", np.nan), 50.0) / 100.0,
-            _component_value(_get_float(integrated, "amfm_phase_locking_component", np.nan), 50.0) / 100.0,
-            _component_value(_get_float(integrated, "rolling_consistency_component", np.nan), 50.0) / 100.0,
+            _component_value(_get_float(integrated, "dynamic_stability_component", np.nan), np.nan) / 100.0,
+            _component_value(_get_float(integrated, "nonlinear_regularity_component", np.nan), np.nan) / 100.0,
+            _component_value(_get_float(integrated, "phase_continuity_component", np.nan), np.nan) / 100.0,
+            _component_value(_get_float(integrated, "excursion_balance_component", np.nan), np.nan) / 100.0,
+            _component_value(_get_float(integrated, "amfm_phase_locking_component", np.nan), np.nan) / 100.0,
+            _component_value(_get_float(integrated, "rolling_consistency_component", np.nan), np.nan) / 100.0,
         ]
 
         title = "Integrated regularity radar\n(higher = stronger component)"
@@ -806,7 +807,7 @@ def _panel_radar(ax, dyn, reg, integrated=None):
 
         def _norm_inv(val, cap):
             if not np.isfinite(val):
-                return 0.5
+                return np.nan
             return float(np.clip(1.0 - val / cap, 0.0, 1.0))
 
         det = getattr(reg, "determinism", np.nan) if reg else np.nan
@@ -818,8 +819,8 @@ def _panel_radar(ax, dyn, reg, integrated=None):
         cv_ext = dyn.stable_cv_extent_percent
 
         values = [
-            float(np.clip(det, 0, 1)) if np.isfinite(det) else 0.5,
-            float(np.clip(L / 15.0, 0, 1)) if np.isfinite(L) else 0.5,
+            float(np.clip(det, 0, 1)) if np.isfinite(det) else np.nan,
+            float(np.clip(L / 15.0, 0, 1)) if np.isfinite(L) else np.nan,
             _norm_inv(sampen, 2.0),
             _norm_inv(jitter, 20.0),
             _norm_inv(shimmer, 50.0),
@@ -828,6 +829,14 @@ def _panel_radar(ax, dyn, reg, integrated=None):
         ]
 
         title = "Complexity radar\n(higher = better / more regular)"
+
+    # 2.1.0: a component that could not be computed is drawn at zero and
+    # labelled "n/a"; it was previously drawn at the mid-scale value 0.5,
+    # which displayed an imputed score as if it had been measured.
+    categories = [
+        c if np.isfinite(v) else f"{c}\n(n/a)" for c, v in zip(categories, values)
+    ]
+    values = [float(v) if np.isfinite(v) else 0.0 for v in values]
 
     N = len(categories)
     angles = np.linspace(0, 2 * np.pi, N, endpoint=False).tolist()

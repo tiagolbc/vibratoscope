@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.1.0"
 
 
 SPLASH_TEXT = (

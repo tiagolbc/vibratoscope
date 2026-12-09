@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 0, 2, 0),
-    prodvers=(2, 0, 2, 0),
+    filevers=(2, 1, 0, 0),
+    prodvers=(2, 1, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -15,14 +15,14 @@ VSVersionInfo(
         StringTable(
           '040904B0',  # Código de idioma: US English, Windows, Unicode
           [
-            StringStruct('CompanyName', u'Tiago Cruz'),
+            StringStruct('CompanyName', u'Tiago Lima Bicalho Cruz'),
             StringStruct('FileDescription', u'Vibrato Analysis Tool'),
-            StringStruct('FileVersion', u'2.0.2.0'),
+            StringStruct('FileVersion', u'2.1.0.0'),
             StringStruct('InternalName', u'VibratoScope'),
-            StringStruct('LegalCopyright', u'© 2026 Dr. Tiago Cruz. Copyright.'),
+            StringStruct('LegalCopyright', u'Copyright 2025-2026 Tiago Lima Bicalho Cruz. MIT License.'),
             StringStruct('OriginalFilename', u'VibratoScope.exe'),
-            StringStruct('ProductName', u'Vibrato Scope'),
-            StringStruct('ProductVersion', u'2.0.2.0')
+            StringStruct('ProductName', u'VibratoScope'),
+            StringStruct('ProductVersion', u'2.1.0.0')
           ]
         )
       ]

@@ -131,8 +131,8 @@ def analyze_frame_ltas(frame, max_freq=700):
     ltas = call(frame, "To Ltas", 6.0)
 
     full_max_dB = call(ltas, "Get maximum", 0, 0, "none")
-    dominant_peak_dB = call(ltas, "Get maximum", 50, max_freq, "none")
-    dominant_peak_Hz = call(ltas, "Get frequency of maximum", 50, max_freq, "none")
+    dominant_peak_dB = call(ltas, "Get maximum", 50, max_freq, "parabolic")
+    dominant_peak_Hz = call(ltas, "Get frequency of maximum", 50, max_freq, "parabolic")
 
     if not np.isfinite(dominant_peak_Hz) or dominant_peak_Hz <= 0:
         return full_max_dB, np.nan, np.nan, [], ltas
@@ -147,8 +147,8 @@ def analyze_frame_ltas(frame, max_freq=700):
             continue
 
         try:
-            dB = call(ltas, "Get maximum", start, end, "none")
-            Hz = call(ltas, "Get frequency of maximum", start, end, "none")
+            dB = call(ltas, "Get maximum", start, end, "parabolic")
+            Hz = call(ltas, "Get frequency of maximum", start, end, "parabolic")
         except Exception:
             dB, Hz = np.nan, np.nan
 
@@ -196,8 +196,8 @@ def sequential_spectrum_test(ltas, prev_f0_Hz, prev_f0_dB, full_frame_dB, diff2=
         return None
 
     try:
-        dB = call(ltas, "Get maximum", lower, upper, "none")
-        Hz = call(ltas, "Get frequency of maximum", lower, upper, "none")
+        dB = call(ltas, "Get maximum", lower, upper, "parabolic")
+        Hz = call(ltas, "Get frequency of maximum", lower, upper, "parabolic")
     except Exception:
         return None
 
@@ -227,8 +227,8 @@ def harmonic_correction(ltas, f0_Hz, f0_dB, full_frame_dB, diff3=10, noise_thres
             continue
 
         try:
-            dB = call(ltas, "Get maximum", lower, upper, "none")
-            Hz = call(ltas, "Get frequency of maximum", lower, upper, "none")
+            dB = call(ltas, "Get maximum", lower, upper, "parabolic")
+            Hz = call(ltas, "Get frequency of maximum", lower, upper, "parabolic")
         except Exception:
             continue
 
