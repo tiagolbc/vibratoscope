@@ -487,3 +487,134 @@ def summarize_full_cycles(full: Sequence[Dict]) -> Dict[str, float]:
         "Shape_Cycle_MAD_cents": nanmean("mean_absolute_deviation_cents"),
         "Shape_Supported_Windows": int(np.sum(np.isfinite(arr("upper_extent_cents")))),
     }
+
+
+CODEBOOK_STABLE_ERROR_PERCENT = 5.0
+
+
+def shape_codebook(times, cents, full_cycles, n_points=64, n_harmonics=4) -> Dict[str, object]:
+    """Cycle-shape codebook (port of VibratoScope Web 0.9.9).
+
+    Each complete cycle is resampled at ``n_points`` + 1 points, detrended
+    by the line through its endpoints, and described by harmonics 1-4 of
+    that contour. The harmonics are rotated so that the fundamental has
+    zero phase and scaled to unit norm, so distances are RMS shape
+    differences independent of extent and timing. Peak- and trough-anchored
+    windows are coded separately. A one-shape model (k = 1) and a two-shape
+    model (k = 2, Lloyd iterations from two initializations) are compared:
+
+    * k1 error < 5 %: single repeated shape;
+    * k2 gain >= 40 % and transition entropy <= 0.3 bit: two shapes,
+      predictable order;
+    * k2 gain >= 60 %: two shapes, unpredictable order;
+    * otherwise: variable shape.
+
+    The thresholds are those of the web version and are descriptive.
+    """
+    out = {"Shape_Codebook_Cycles": 0, "Shape_Codebook_K1_Error_percent": np.nan,
+           "Shape_Codebook_K2_Error_percent": np.nan, "Shape_Codebook_K2_Gain_percent": np.nan,
+           "Shape_Codebook_K2_Transition_Entropy_bits": np.nan,
+           "Shape_Codebook_Pattern": "insufficient cycles"}
+    times = np.asarray(times, dtype=float)
+    cents = np.asarray(cents, dtype=float)
+    if times.size < 2 or len(full_cycles) < 8:
+        return out
+    groups: Dict[str, list] = {}
+    k = np.arange(n_points)
+    for c in full_cycles:
+        T = c["end_time_s"] - c["start_time_s"]
+        if not T > 0:
+            continue
+        tt = c["start_time_s"] + T * np.arange(n_points + 1) / n_points
+        if tt[0] < times[0] or tt[-1] > times[-1]:
+            continue
+        v = np.interp(tt, times, cents)
+        # Reject windows that interpolate across missing samples.
+        j = np.searchsorted(times, tt).clip(1, times.size - 1)
+        if not (np.all(np.isfinite(cents[j])) and np.all(np.isfinite(cents[j - 1]))):
+            continue
+        d = v[:n_points] - v[0] - (v[n_points] - v[0]) * k / n_points
+        re = np.array([np.sum(d * np.cos(2 * np.pi * h * k / n_points)) for h in range(1, n_harmonics + 1)])
+        im = np.array([-np.sum(d * np.sin(2 * np.pi * h * k / n_points)) for h in range(1, n_harmonics + 1)])
+        phi = np.arctan2(im[0], re[0])
+        vec = []
+        for h in range(1, n_harmonics + 1):
+            cr, ci = np.cos(-h * phi), np.sin(-h * phi)
+            vec += [re[h - 1] * cr - im[h - 1] * ci, re[h - 1] * ci + im[h - 1] * cr]
+        vec = np.asarray(vec)
+        nrm = np.sqrt(np.sum(vec ** 2))
+        if not nrm > 1e-6:
+            continue
+        groups.setdefault(c.get("anchor_kind") or "all", []).append(vec / nrm)
+
+    def lloyd(V, lab):
+        lab = lab.copy()
+        for _ in range(60):
+            if not (np.any(lab == 0) and np.any(lab == 1)):
+                return None
+            C = [V[lab == j].mean(axis=0) for j in (0, 1)]
+            new = np.where(np.sum((V - C[0]) ** 2, 1) <= np.sum((V - C[1]) ** 2, 1), 0, 1)
+            if np.array_equal(new, lab):
+                err = np.sqrt(np.mean([np.sum((V[i] - C[lab[i]]) ** 2) for i in range(len(V))]))
+                return lab, err
+            lab = new
+        return None
+
+    e1, e2, H, n = [], [], [], 0
+    for V in groups.values():
+        if len(V) < 4:
+            continue
+        V = np.asarray(V)
+        n += len(V)
+        C = V.mean(axis=0)
+        dc = np.sum((V - C) ** 2, axis=1)
+        e1.append(np.sqrt(np.mean(dc)))
+        far = int(np.argmax(dc))
+        far2 = int(np.argmax(np.sum((V - V[far]) ** 2, axis=1)))
+        inits = [np.arange(len(V)) % 2,
+                 np.where(np.sum((V - V[far]) ** 2, 1) <= np.sum((V - V[far2]) ** 2, 1), 0, 1)]
+        best = None
+        for init in inits:
+            r = lloyd(V, init)
+            if r and (best is None or r[1] < best[1]):
+                best = r
+        if best is None:
+            continue
+        e2.append(best[1])
+        lab = best[0]
+        Tm = np.zeros((2, 2))
+        for i in range(1, len(lab)):
+            Tm[lab[i - 1], lab[i]] += 1
+        h = tot = 0.0
+        for row in Tm:
+            s = row.sum()
+            if not s:
+                continue
+            for x in row:
+                if x:
+                    h -= s * (x / s) * np.log2(x / s)
+            tot += s
+        H.append(h / tot if tot else np.nan)
+    out["Shape_Codebook_Cycles"] = int(n)
+    if not e1 or n < 8:
+        return out
+    k1 = 100 * float(np.mean(e1))
+    out["Shape_Codebook_K1_Error_percent"] = k1
+    gain = ent = np.nan
+    if e2:
+        k2 = 100 * float(np.mean(e2))
+        gain = 100 * (1 - k2 / max(1e-12, k1))
+        Hf = [x for x in H if np.isfinite(x)]
+        ent = float(np.mean(Hf)) if Hf else np.nan
+        out.update({"Shape_Codebook_K2_Error_percent": k2, "Shape_Codebook_K2_Gain_percent": gain,
+                    "Shape_Codebook_K2_Transition_Entropy_bits": ent})
+    if k1 < CODEBOOK_STABLE_ERROR_PERCENT:
+        pattern = "single repeated shape"
+    elif np.isfinite(gain) and gain >= 40 and np.isfinite(ent) and ent <= 0.3:
+        pattern = "two shapes, predictable order"
+    elif np.isfinite(gain) and gain >= 60:
+        pattern = "two shapes, unpredictable order"
+    else:
+        pattern = "variable shape"
+    out["Shape_Codebook_Pattern"] = pattern
+    return out

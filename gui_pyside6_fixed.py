@@ -105,8 +105,10 @@ from cycle_model import (
     half_cycles_from_params,
     full_cycle_measurements,
     summarize_full_cycles,
+    shape_codebook,
 )
 from f0_noise_floor import noise_floor_for_regions
+from web_corefm import compute_web_corefm
 from audio_recorder import AudioRecorder
 
 from regularity import (
@@ -4415,6 +4417,12 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         full = list(getattr(self, "full_cycle_windows", []) or [])
         fc = summarize_full_cycles(full)
         summary_data.update(fc)
+        contour = getattr(self, "_full_cycle_contour", None)
+        if contour is not None and full:
+            try:
+                summary_data.update(shape_codebook(contour[0], contour[1], full))
+            except Exception as exc:
+                print(f"[WARN] Shape codebook failed: {exc}")
         summary_data["HalfCycle_Mean_Rate_Hz"] = summary_data.get("mean_rate_unsmoothed", np.nan)
         summary_data["HalfCycle_SD_Rate_Hz"] = summary_data.get("stdev_rate_unsmoothed", np.nan)
         summary_data["HalfCycle_Median_Rate_Hz"] = summary_data.get("median_rate_unsmoothed", np.nan)
@@ -4463,6 +4471,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         if not hasattr(self, "cycle_model_regions"):
             self.cycle_model_regions = []
         self.full_cycle_windows.extend(region_full)
+        self._full_cycle_contour = (contour_times, contour_cents)
         info = getattr(all_idx, "cycle_model_info", None)
         if isinstance(info, dict):
             self.cycle_model_regions.append(dict(info))
@@ -4591,6 +4600,17 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "F0NoiseFloor_SD_cents": summary_data.get("F0NoiseFloor_SD_cents", np.nan),
             "F0NoiseFloor_Ratio_to_HalfExtent_%": summary_data.get("F0NoiseFloor_Ratio_to_HalfExtent_%", np.nan),
             "F0NoiseFloor_Level": summary_data.get("F0NoiseFloor_Level", "unavailable"),
+            "Shape_Codebook_Pattern": summary_data.get("Shape_Codebook_Pattern", ""),
+            "Shape_Codebook_K1_Error_%": summary_data.get("Shape_Codebook_K1_Error_percent", np.nan),
+            "Shape_Codebook_K2_Gain_%": summary_data.get("Shape_Codebook_K2_Gain_percent", np.nan),
+            "Shape_Codebook_K2_Transition_Entropy_bits": summary_data.get("Shape_Codebook_K2_Transition_Entropy_bits", np.nan),
+            "CoreFM_Web099": summary_data.get("CoreFM_Web099", np.nan),
+            "CoreFM_Web099_Label": summary_data.get("CoreFM_Web099_Label", "not available"),
+            "CoreFM_Web099_DynamicStability": summary_data.get("CoreFM_Web099_DynamicStability", np.nan),
+            "CoreFM_Web099_NonlinearRegularity": summary_data.get("CoreFM_Web099_NonlinearRegularity", np.nan),
+            "CoreFM_Web099_PhaseContinuity": summary_data.get("CoreFM_Web099_PhaseContinuity", np.nan),
+            "CoreFM_Web099_RollingConsistency": summary_data.get("CoreFM_Web099_RollingConsistency", np.nan),
+            "CoreFM_Web099_SampEn_Excess": summary_data.get("CoreFM_Web099_SampEn_Excess", np.nan),
 
             "CV_Rate_Filtered_%": summary_data.get("CV_Rate_Filtered_%", np.nan),
             "CV_Rate_NoFilter_%": summary_data.get("CV_Rate_NoFilter_%", np.nan),
@@ -9110,6 +9130,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         self.edge_guard_excluded_half_cycles = 0
         self.full_cycle_windows = []
         self.cycle_model_regions = []
+        self._full_cycle_contour = None
         for reg_idx, (t_start, t_end) in enumerate(selected_regions):
             mask = (t_uniform >= t_start) & (t_uniform <= t_end)
             t_region = t_uniform[mask]
@@ -9481,6 +9502,15 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             ))
         except Exception as exc:
             print(f"[WARN] F0 noise-floor diagnostic failed: {exc}")
+        # Web 0.9.9 Core FM, reported separately. The published 2.0.3 Core FM
+        # (Integrated_* fields) is unchanged and remains the primary index.
+        try:
+            summary_data.update(compute_web_corefm(
+                list(getattr(self, "full_cycle_windows", []) or []),
+                pitch_times_source, pitch_values_source, selected_regions,
+            ))
+        except Exception as exc:
+            print(f"[WARN] Web 0.9.9 Core FM failed: {exc}")
         summary_data["ROI_InterpretationNote"] = self._build_roi_interpretation_note(summary_data)
 
         df_avg = pd.DataFrame([{**summary_data, "File_Name": os.path.basename(file_path)}])
