@@ -308,13 +308,21 @@ def apply_bandpass_filter(
 
     n = max(len(a), len(b))
     default_padlen = 3 * (n - 1)
+    # VibratoScope 2.1.0: the SciPy default pad (3 * (filter order terms - 1),
+    # i.e. 24 samples for a 4th-order band-pass) is far shorter than the
+    # impulse response of a narrow 3-9 Hz band-pass at 100 Hz.  The resulting
+    # start/end transients displaced the first and last extrema by up to 8%.
+    # The odd-extension pad is therefore extended to three periods of the
+    # low cutoff frequency (1 s for 3 Hz), limited by the signal length.
+    long_padlen = int(round(3.0 * float(fs) / max(float(lowcut), 1e-6)))
+    padlen = min(x.size - 1, max(default_padlen, long_padlen))
 
     try:
         if x.size <= default_padlen:
             # Too short for pad mode
             y = filtfilt(b, a, x, method="gust")
         else:
-            y = filtfilt(b, a, x, method="pad", padlen=default_padlen)
+            y = filtfilt(b, a, x, method="pad", padtype="odd", padlen=padlen)
     except Exception:
         try:
             y = filtfilt(b, a, x, method="gust")

@@ -296,7 +296,9 @@ def sample_entropy(time_series, m=2, r=None, distance="chebyshev", debug=False):
         raise ValueError(f"Unknown distance metric: {distance}")
 
     def _phi(m_len):
-        patterns = np.array([x[i:i + m_len] for i in range(N - m_len + 1)], dtype=float)
+        # Richman & Moorman (2000): the same N - m templates are used for
+        # lengths m and m + 1 (VibratoScope 2.1.0; previously N - m_len + 1).
+        patterns = np.array([x[i:i + m_len] for i in range(N - m)], dtype=float)
         if len(patterns) < 2:
             return 0.0
 

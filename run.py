@@ -11,7 +11,7 @@ from gui_pyside6_fixed import VibratoGUI
 from splash import show_splash, choose_app_mode
 
 
-APP_ID = "VibratoScope.2.0.2"
+APP_ID = "VibratoScope.2.1.0"
 APP_ICON_NAME = "logo.ico"
 
 
@@ -65,4 +65,10 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--selftest":
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import matplotlib
+        matplotlib.use("Agg")
+        from selftest import run_selftest
+        raise SystemExit(run_selftest(sys.argv[2] if len(sys.argv) > 2 else "selftest.json"))
     raise SystemExit(main())

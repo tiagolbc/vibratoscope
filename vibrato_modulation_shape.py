@@ -89,6 +89,9 @@ MODULATION_SHAPE_DEFAULTS: Dict[str, float | str | bool | int] = {
     "dominant_band_halfwidth_hz": 0.50,
     "entropy_bin_width_hz": 0.50,
     "top_n_components": 5,
+    "interpolate_dominant_peak": True,
+    "asymmetry_complete_cycles_only": True,
+    "asymmetry_upsample_factor": 10,
 
     # Rolling spectrum
     "compute_rolling_shape": True,
@@ -348,11 +351,15 @@ def compute_modulation_spectrum(
     if t1 <= t0:
         return _empty_spectrum_result()
 
-    n_uniform = int(np.floor((t1 - t0) * fs)) + 1
+    # 2.1.0: exact 1/fs spacing.  The former floor((t1 - t0) * fs) + 1
+    # with linspace lost one sample whenever the product fell just below an
+    # integer in floating point (e.g. 2.99 * 100 = 298.999...), stretching
+    # the grid and biasing the dominant modulation frequency by +0.3%.
+    n_uniform = int(np.floor((t1 - t0) * fs + 1e-6)) + 1
     if n_uniform < 8:
         return _empty_spectrum_result()
 
-    t_uniform = np.linspace(t0, t1, n_uniform)
+    t_uniform = t0 + np.arange(n_uniform, dtype=float) / fs
     interp = interp1d(t, y, kind="linear", bounds_error=False, fill_value=np.nan)
     y_uniform = np.asarray(interp(t_uniform), dtype=float)
     y_uniform = _nan_interp_1d(y_uniform)
@@ -396,6 +403,15 @@ def compute_modulation_spectrum(
     # Dominant component.
     dom_idx = int(np.argmax(p_band))
     dom_freq = float(f_band[dom_idx])
+    # 2.1.0: quadratic interpolation of the log-power peak (QIFFT; Smith &
+    # Serra 1987) removes the FFT-grid quantization of the dominant
+    # modulation frequency (up to half a bin, 0.012 Hz at 3 s).
+    if bool(opts.get("interpolate_dominant_peak", True)) and 0 < dom_idx < p_band.size - 1:
+        a, b, c = np.log(np.maximum(p_band[dom_idx - 1:dom_idx + 2], 1e-300))
+        denom = a - 2.0 * b + c
+        if np.isfinite(denom) and denom < 0:
+            offset = float(np.clip(0.5 * (a - c) / denom, -0.5, 0.5))
+            dom_freq = float(dom_freq + offset * (f_band[1] - f_band[0]))
     dom_power = float(p_band[dom_idx])
     dom_fraction = float(p_norm[dom_idx])
 
@@ -663,6 +679,7 @@ def compute_cycle_waveform_similarity(
     min_cycles = int(opts.get("min_cycles_for_shape", 3))
     if len(cycles) < min_cycles:
         return _empty_cycle_shape_result(opts)
+    complete_span = (float(boundary_times[0]), float(boundary_times[-1]))
 
     cycle_matrix = np.vstack(cycles)
     zcycles = np.vstack([_zscore_cycle(c) for c in cycle_matrix])
@@ -690,6 +707,7 @@ def compute_cycle_waveform_similarity(
         "waveform_template": template,
         "cycle_waveforms": cycle_matrix,
         "cycle_periods_s": np.asarray(periods, dtype=float),
+        "complete_cycle_span_s": complete_span,
     }
 
 
@@ -1051,7 +1069,27 @@ def analyze_vibrato_modulation_shape(
     # residual contour is therefore used for waveform shape and asymmetry.
     spectrum = compute_modulation_spectrum(times, vib, options=opts)
     cycles = compute_cycle_waveform_similarity(times, shape_vib, phase_rad=phase_rad, options=opts)
-    asym = compute_modulation_asymmetry(shape_vib)
+    # 2.1.0: asymmetry descriptors are computed over the complete cycles
+    # only.  Partial cycles at the excerpt edges (and the reference-line edge
+    # transient) shifted the zero line and produced 3-4% positive/negative
+    # asymmetry for a pure sinusoid.
+    asym_input = shape_vib
+    span = cycles.get("complete_cycle_span_s")
+    if bool(opts.get("asymmetry_complete_cycles_only", True)) and span is not None:
+        in_span = np.isfinite(times) & (times >= span[0]) & (times < span[1])
+        if np.sum(in_span & np.isfinite(shape_vib)) >= 10:
+            asym_input = shape_vib[in_span]
+            # With about nine samples per half-cycle at 100 Hz, the sample
+            # means of positive and negative excursions depend on where the
+            # grid falls in each cycle (1-3% for a pure sine).  The contour
+            # is therefore evaluated on a ten-times finer cubic grid.
+            ts = times[in_span]
+            ok = np.isfinite(ts) & np.isfinite(asym_input)
+            if np.sum(ok) >= 4 and np.all(np.diff(ts[ok]) > 0):
+                upsample = max(1, int(opts.get("asymmetry_upsample_factor", 10)))
+                fine_t = np.linspace(ts[ok][0], ts[ok][-1], (np.sum(ok) - 1) * upsample + 1)
+                asym_input = interp1d(ts[ok], asym_input[ok], kind="cubic")(fine_t)
+    asym = compute_modulation_asymmetry(asym_input)
     sine_fit = compute_sine_template_fit(cycles.get("waveform_template", np.array([], dtype=float)))
 
     if bool(opts.get("compute_rolling_shape", True)):

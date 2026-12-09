@@ -1,5 +1,7 @@
 # VibratoScope 2.0.2 — Correções e validação numérica
 
+> As correções da versão 2.1.0 estão descritas em `CORRECTIONS_2_1_0.md`.
+
 Este pacote parte integralmente do ZIP fornecido pelo autor. As alterações foram limitadas aos problemas de implementação confirmados por inspeção do código e por testes com sinais sintéticos de referência conhecida.
 
 ## Arquivos modificados

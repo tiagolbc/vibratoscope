@@ -74,6 +74,7 @@ except ImportError as exc:
 from pitch import (
     load_audio,
     extract_pitch_with_praat,
+    extract_pitch_with_praat_adaptive,
     extract_pitch_with_yin,
     extract_pitch_with_hps,
     extract_pitch_with_reaper,
@@ -98,7 +99,16 @@ from core import (
     create_vibrato_dataframe,
     smooth_vibrato_parameters,
     compute_jitter_metrics,
+    exclude_edge_half_cycles,
 )
+from cycle_model import (
+    half_cycles_from_params,
+    full_cycle_measurements,
+    summarize_full_cycles,
+    shape_codebook,
+)
+from f0_noise_floor import noise_floor_for_regions
+from web_corefm import compute_web_corefm
 from audio_recorder import AudioRecorder
 
 from regularity import (
@@ -109,6 +119,7 @@ from regularity import (
 )
 from vibrato_dynamics import (
     analyze_vibrato_dynamics,
+    DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS,
     dynamics_result_to_dict,
     dynamics_series_to_dataframe,
     plot_vibrato_dynamics_panel,
@@ -156,7 +167,7 @@ from vibrato_advanced_options import (
     ADVANCED_CREDITS_ADDITION,
 )
 
-APP_VERSION = "2.0.2"
+APP_VERSION = "2.1.0"
 
 UI_BG = "#09111f"
 UI_PANEL = "#0f1b2d"
@@ -828,7 +839,8 @@ ANALYSIS_OPTION_HELP = {
         "• filtered: extent is measured from the band-pass filtered contour\n\n"
         "What changes:\n"
         "Raw usually preserves amplitude better.\n"
-        "Filtered may produce cleaner vibrato cycles, but can reduce measured extent in some cases."
+        "Filtered is attenuated near the band-pass cutoffs: with the default 3-9 Hz band, "
+        "extent is about 10% low at 8 Hz and about 50% low at 9 Hz. Use raw for research measurements."
     ),
     "peak_prominence": (
         "Peak prominence\n\n"
@@ -1531,6 +1543,9 @@ class VibratoGUI(QMainWindow):
         self.alternative_used = False
         self.harmonic_used = None
         self.harmonic_frequency = None
+        self.last_praat_adaptive_used = False
+        self.last_praat_pitch_floor_hz = np.nan
+        self.last_praat_preliminary_median_f0_hz = np.nan
         self.analysis_options = self.get_default_analysis_options()
         self._apply_app_mode_analysis_preset()
 
@@ -3746,6 +3761,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "detailed_nofilter_csv": os.path.join(save_dir, f"{base_name}_detailed_vibrato_data_nofilter.csv"),
             "detailed_nofilter_smoothed_csv": os.path.join(save_dir, f"{base_name}_detailed_vibrato_data_nofilter_smoothed.csv"),
             "region_csv": os.path.join(save_dir, f"{base_name}_region_vibrato_data.csv"),
+            "full_cycles_csv": os.path.join(save_dir, f"{base_name}_full_cycle_data.csv"),
             "averaged_csv": os.path.join(save_dir, f"{base_name}_averaged_vibrato_data.csv"),
             "quick_csv": os.path.join(save_dir, f"{base_name}_file_quick_summary.csv"),
 
@@ -3899,6 +3915,9 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         self.alternative_used = False
         self.harmonic_used = None
         self.harmonic_frequency = None
+        self.last_praat_adaptive_used = False
+        self.last_praat_pitch_floor_hz = np.nan
+        self.last_praat_preliminary_median_f0_hz = np.nan
         self.actual_pitch_method.set("praat")
         self.ax.clear()
         self._apply_matplotlib_dark_theme()
@@ -3970,7 +3989,30 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         method = self.pitch_method.get().strip().lower()
         if method == "praat":
             try:
-                times, pitch_hz = extract_pitch_with_praat(file_path, fmin=fmin, fmax=fmax)
+                # VibratoScope 2.1.0: the adaptive two-pass floor is used in
+                # both modes.  With the fixed 50 Hz floor, Praat's longer
+                # analysis window smoothed the vibrato and underestimated
+                # half-extent by 4-6% on synthetic voices (adaptive: about 1%).
+                # A fixed floor remains available through the analysis option
+                # ``praat_fixed_floor`` for replication of earlier results.
+                if not bool(self.analysis_options.get("praat_fixed_floor", False)):
+                    times, pitch_hz, praat_info = extract_pitch_with_praat_adaptive(
+                        file_path,
+                        fmin=fmin,
+                        fmax=fmax,
+                        floor_factor=0.75,
+                        return_info=True,
+                    )
+                    self.last_praat_adaptive_used = bool(praat_info.get("adaptive_used", False))
+                    self.last_praat_pitch_floor_hz = float(praat_info.get("final_floor_hz", fmin))
+                    self.last_praat_preliminary_median_f0_hz = float(
+                        praat_info.get("preliminary_median_f0_hz", np.nan)
+                    )
+                else:
+                    times, pitch_hz = extract_pitch_with_praat(file_path, fmin=fmin, fmax=fmax)
+                    self.last_praat_adaptive_used = False
+                    self.last_praat_pitch_floor_hz = float(fmin)
+                    self.last_praat_preliminary_median_f0_hz = np.nan
                 self.actual_pitch_method.set("praat")
                 return times, np.asarray(pitch_hz, dtype=float)
             except Exception as exc:
@@ -4012,17 +4054,28 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         self.actual_pitch_method.set("yin")
         return times, np.asarray(pitch_hz, dtype=float)
 
-    def _repair_pitch_time_axis(self, times, pitch_hz, duration_s=None, force=False):
-        """
-        Repair only the pitch time axis when a local Praat/Parselmouth
-        environment returns a time vector that cannot be used for resampling.
+    def _pitch_time_step_for_current_method(self):
+        """Return the configured frame step for the active pitch backend."""
+        method = str(self.actual_pitch_method.get()).strip().lower()
+        if method in {"praat", "yin"}:
+            return 0.005
+        if method == "hps":
+            return 0.010
+        if method == "sfeeds":
+            return 0.0033
+        return None
 
-        This does not alter pitch values. It only rebuilds the time axis when
-        the original time vector is missing, mismatched, collapsed, shifted, or
-        incompatible with the real audio duration.
+    def _repair_pitch_time_axis(self, times, pitch_hz, duration_s=None, force=False):
+        """Repair an unusable pitch time axis without stretching valid data.
+
+        Native extractor times are always preserved when they are finite,
+        aligned with the pitch vector, and strictly increasing. If repair is
+        unavoidable, the function uses the backend frame step and centers the
+        reconstructed frame support within the audio duration. It never maps
+        frame centers to both audio endpoints with ``linspace``.
         """
-        pitch = np.asarray(pitch_hz, dtype=float)
-        t = np.asarray(times, dtype=float)
+        pitch = np.asarray(pitch_hz, dtype=float).ravel()
+        t = np.asarray(times, dtype=float).ravel()
 
         if pitch.size == 0:
             return t
@@ -4041,50 +4094,59 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         except Exception:
             duration_s = None
 
-        if force:
-            if duration_s is not None:
-                return np.linspace(0.0, duration_s, pitch.size)
-            return np.arange(pitch.size, dtype=float) / 100.0
-
-        bad_time = False
-
-        if t.size != pitch.size:
-            bad_time = True
-        else:
+        valid_native = False
+        if not force and t.size == pitch.size:
             finite_t = np.isfinite(t)
-            if np.sum(finite_t) < 2:
-                bad_time = True
-            else:
+            if np.sum(finite_t) >= 2:
                 tv = t[finite_t]
-                t_min = float(np.nanmin(tv))
-                t_max = float(np.nanmax(tv))
-                span = t_max - t_min
+                diffs = np.diff(tv)
+                valid_native = (
+                    np.all(diffs > 0)
+                    and np.isfinite(tv[0])
+                    and np.isfinite(tv[-1])
+                )
+                if valid_native and duration_s is not None:
+                    span = float(tv[-1] - tv[0])
+                    valid_native = (
+                        span > 0.25 * duration_s
+                        and span < 1.50 * duration_s
+                        and tv[0] >= -0.05 * duration_s
+                        and tv[-1] <= 1.25 * duration_s
+                    )
 
-                if not np.isfinite(span) or span <= 0:
-                    bad_time = True
-
-                if duration_s is not None and np.isfinite(span):
-                    if span < 0.25 * duration_s:
-                        bad_time = True
-                    if span > 1.50 * duration_s:
-                        bad_time = True
-                    if t_min < -0.05 * duration_s:
-                        bad_time = True
-                    if t_max > 1.25 * duration_s:
-                        bad_time = True
-
-        if not bad_time:
+        if valid_native:
             return t
 
-        if duration_s is not None:
-            print(
-                "[WARN] Repairing pitch time axis for analysis "
-                f"(n={pitch.size}, duration={duration_s:.3f}s)."
-            )
-            return np.linspace(0.0, duration_s, pitch.size)
+        step = None
+        finite_t = t[np.isfinite(t)] if t.size else np.array([], dtype=float)
+        if finite_t.size >= 2:
+            diffs = np.diff(finite_t)
+            diffs = diffs[np.isfinite(diffs) & (diffs > 0)]
+            if diffs.size:
+                step = float(np.nanmedian(diffs))
 
-        print("[WARN] Repairing pitch time axis for analysis using 100 Hz fallback.")
-        return np.arange(pitch.size, dtype=float) / 100.0
+        if step is None or not np.isfinite(step) or step <= 0:
+            step = self._pitch_time_step_for_current_method()
+
+        if step is None or not np.isfinite(step) or step <= 0:
+            if duration_s is not None:
+                step = duration_s / float(max(1, pitch.size))
+            else:
+                step = 0.01
+
+        support_span = step * float(max(0, pitch.size - 1))
+        if duration_s is not None:
+            start_time = max(0.0, 0.5 * (duration_s - support_span))
+            if start_time + support_span > duration_s + max(1e-9, 0.5 * step):
+                start_time = 0.0
+        else:
+            start_time = 0.0
+
+        print(
+            "[WARN] Repairing pitch time axis without endpoint stretching "
+            f"(n={pitch.size}, step={step:.6f}s, start={start_time:.6f}s)."
+        )
+        return start_time + np.arange(pitch.size, dtype=float) * step
 
     def _prepare_centered_pitch_contour(self, times, pitch_hz, duration_s=None):
         threshold = float(self.analysis_options.get("outlier_threshold", 5.0))
@@ -4342,6 +4404,80 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             return None
         return np.concatenate(segments)
 
+    def _apply_full_cycle_summary(self, summary_data, analysis_options, paths):
+        """Add complete-cycle measures and make them the primary rate (2.1.0).
+
+        Half-cycle rate (1 / (2 x half-cycle duration)) is biased upward and its
+        variability is inflated when rise and fall durations differ, even for a
+        perfectly periodic contour. The complete-cycle rate (reciprocal
+        duration between same-kind extrema) is unbiased for periodic shapes.
+        The half-cycle values remain available as HalfCycle_* fields, and
+        analysis_options['primary_rate_definition'] = 'half_cycle' restores
+        the 2.0.x primary fields.
+        """
+        full = list(getattr(self, "full_cycle_windows", []) or [])
+        fc = summarize_full_cycles(full)
+        summary_data.update(fc)
+        contour = getattr(self, "_full_cycle_contour", None)
+        if contour is not None and full:
+            try:
+                summary_data.update(shape_codebook(contour[0], contour[1], full))
+            except Exception as exc:
+                print(f"[WARN] Shape codebook failed: {exc}")
+        summary_data["HalfCycle_Mean_Rate_Hz"] = summary_data.get("mean_rate_unsmoothed", np.nan)
+        summary_data["HalfCycle_SD_Rate_Hz"] = summary_data.get("stdev_rate_unsmoothed", np.nan)
+        summary_data["HalfCycle_Median_Rate_Hz"] = summary_data.get("median_rate_unsmoothed", np.nan)
+        summary_data["HalfCycle_CV_Rate_%"] = summary_data.get("Global_CV_Rate_%", np.nan)
+        gj = summary_data.get("Global_Jitter", np.nan)
+        summary_data["CV_HalfCycleDuration_%"] = 100.0 * gj if np.isfinite(gj) else np.nan
+
+        regions = list(getattr(self, "cycle_model_regions", []) or [])
+        summary_data["CycleModel"] = "shape_adaptive (web 0.9.9)" if regions else "detection (2.0.x)"
+        summary_data["CycleModel_ShapePreserved_Regions"] = int(sum(1 for r in regions if r.get("preserve_shape")))
+        summary_data["CycleModel_Regions"] = int(len(regions))
+        summary_data["CycleModel_Rejected_HalfCycles"] = int(sum(int(r.get("n_rejected_half_cycles", 0)) for r in regions))
+        summary_data["CycleModel_Split_Extrema"] = int(sum(int(r.get("n_split_extrema", 0)) for r in regions))
+
+        primary = str(analysis_options.get("primary_rate_definition", "full_cycle")).strip().lower()
+        summary_data["PrimaryRateDefinition"] = primary
+        if primary == "full_cycle" and fc.get("FullCycle_Windows", 0) >= 2:
+            rates = np.array([c["rate_hz"] for c in full], dtype=float)
+            rates = rates[np.isfinite(rates)]
+            summary_data["mean_rate_unsmoothed"] = fc["FullCycle_Rate_Hz"]
+            summary_data["stdev_rate_unsmoothed"] = fc["FullCycle_Rate_SD_Hz"]
+            summary_data["median_rate_unsmoothed"] = float(np.median(rates)) if rates.size else np.nan
+            summary_data["Global_CV_Rate_%"] = fc["FullCycle_Rate_CV_percent"]
+
+        if full and paths and paths.get("full_cycles_csv"):
+            try:
+                pd.DataFrame(full).to_csv(paths["full_cycles_csv"], index=False)
+            except Exception as exc:
+                print(f"[WARN] Could not save full-cycle table: {exc}")
+
+    def _collect_full_cycles(self, filtered_params, contour_times, contour_cents, all_idx, t_start, t_end, file_name):
+        """Complete-cycle windows for one region (web 0.9.9 cycle model)."""
+        try:
+            region_full = full_cycle_measurements(
+                half_cycles_from_params(filtered_params), contour_times, contour_cents
+            )
+        except Exception as exc:
+            print(f"[WARN] Full-cycle measurement failed: {exc}")
+            region_full = []
+        for c in region_full:
+            c["File_Name"] = file_name
+            c["Region_Start"] = t_start
+            c["Region_End"] = t_end
+        if not hasattr(self, "full_cycle_windows"):
+            self.full_cycle_windows = []
+        if not hasattr(self, "cycle_model_regions"):
+            self.cycle_model_regions = []
+        self.full_cycle_windows.extend(region_full)
+        self._full_cycle_contour = (contour_times, contour_cents)
+        info = getattr(all_idx, "cycle_model_info", None)
+        if isinstance(info, dict):
+            self.cycle_model_regions.append(dict(info))
+        return region_full
+
     def _compute_region_stats(self, df_region_cycles, region_pitch_hz, t_start, t_end, file_name):
         if df_region_cycles.empty:
             return None
@@ -4375,7 +4511,11 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "Avg_RFC_cents_per_s": avg_rfc,
             "StDev_RFC_cents_per_s": std_rfc,
             "Median_RFC_cents_per_s": median_rfc,
+            # 'Jitter' is kept for compatibility with 2.0.x exports. It is the
+            # coefficient of variation of half-cycle durations (a fraction),
+            # not a cycle-to-cycle jitter; see CV_HalfCycleDuration_%.
             "Jitter": jitter,
+            "CV_HalfCycleDuration_%": 100.0 * jitter if np.isfinite(jitter) else np.nan,
             "CV_Rate_%": cv_rate,
             "CV_Extent_%": cv_extent,
             "Avg_F0_Hz": avg_f0,
@@ -4437,6 +4577,41 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "Global_Jitter": summary_data.get("Global_Jitter", np.nan),
             "Global_CV_Rate_%": summary_data.get("Global_CV_Rate_%", np.nan),
             "Global_CV_HalfExtent_%": summary_data.get("Global_CV_Extent_%", np.nan),
+
+            # Complete-cycle model (2.1.0; port of VibratoScope Web 0.9.9)
+            "PrimaryRateDefinition": summary_data.get("PrimaryRateDefinition", "half_cycle"),
+            "CycleModel": summary_data.get("CycleModel", ""),
+            "CycleModel_ShapePreserved_Regions": summary_data.get("CycleModel_ShapePreserved_Regions", np.nan),
+            "FullCycle_Windows": summary_data.get("FullCycle_Windows", np.nan),
+            "FullCycle_Rate_Hz": summary_data.get("FullCycle_Rate_Hz", np.nan),
+            "FullCycle_Rate_CV_%": summary_data.get("FullCycle_Rate_CV_percent", np.nan),
+            "FullCycle_HalfExtent_cents": summary_data.get("FullCycle_HalfExtent_cents", np.nan),
+            "FullCycle_HalfExtent_CV_%": summary_data.get("FullCycle_HalfExtent_CV_percent", np.nan),
+            "FullCycle_Period_Jitter_SameAnchor_%": summary_data.get("FullCycle_Period_Jitter_SameAnchor_percent", np.nan),
+            "FullCycle_Extent_Shimmer_SameAnchor_%": summary_data.get("FullCycle_Extent_Shimmer_SameAnchor_percent", np.nan),
+            "HalfCycle_Mean_Rate_Hz": summary_data.get("HalfCycle_Mean_Rate_Hz", np.nan),
+            "HalfCycle_CV_Rate_%": summary_data.get("HalfCycle_CV_Rate_%", np.nan),
+            "CV_HalfCycleDuration_%": summary_data.get("CV_HalfCycleDuration_%", np.nan),
+            "Shape_Upper_Extent_cents": summary_data.get("Shape_Upper_Extent_cents", np.nan),
+            "Shape_Lower_Extent_cents": summary_data.get("Shape_Lower_Extent_cents", np.nan),
+            "Shape_Amplitude_Asymmetry_%": summary_data.get("Shape_Amplitude_Asymmetry_percent", np.nan),
+            "Shape_Duration_Asymmetry_%": summary_data.get("Shape_Duration_Asymmetry_percent", np.nan),
+            "Shape_Contour_Skewness": summary_data.get("Shape_Contour_Skewness", np.nan),
+            "Shape_Cycle_MAD_cents": summary_data.get("Shape_Cycle_MAD_cents", np.nan),
+            "F0NoiseFloor_SD_cents": summary_data.get("F0NoiseFloor_SD_cents", np.nan),
+            "F0NoiseFloor_Ratio_to_HalfExtent_%": summary_data.get("F0NoiseFloor_Ratio_to_HalfExtent_%", np.nan),
+            "F0NoiseFloor_Level": summary_data.get("F0NoiseFloor_Level", "unavailable"),
+            "Shape_Codebook_Pattern": summary_data.get("Shape_Codebook_Pattern", ""),
+            "Shape_Codebook_K1_Error_%": summary_data.get("Shape_Codebook_K1_Error_percent", np.nan),
+            "Shape_Codebook_K2_Gain_%": summary_data.get("Shape_Codebook_K2_Gain_percent", np.nan),
+            "Shape_Codebook_K2_Transition_Entropy_bits": summary_data.get("Shape_Codebook_K2_Transition_Entropy_bits", np.nan),
+            "CoreFM_Web099": summary_data.get("CoreFM_Web099", np.nan),
+            "CoreFM_Web099_Label": summary_data.get("CoreFM_Web099_Label", "not available"),
+            "CoreFM_Web099_DynamicStability": summary_data.get("CoreFM_Web099_DynamicStability", np.nan),
+            "CoreFM_Web099_NonlinearRegularity": summary_data.get("CoreFM_Web099_NonlinearRegularity", np.nan),
+            "CoreFM_Web099_PhaseContinuity": summary_data.get("CoreFM_Web099_PhaseContinuity", np.nan),
+            "CoreFM_Web099_RollingConsistency": summary_data.get("CoreFM_Web099_RollingConsistency", np.nan),
+            "CoreFM_Web099_SampEn_Excess": summary_data.get("CoreFM_Web099_SampEn_Excess", np.nan),
 
             "CV_Rate_Filtered_%": summary_data.get("CV_Rate_Filtered_%", np.nan),
             "CV_Rate_NoFilter_%": summary_data.get("CV_Rate_NoFilter_%", np.nan),
@@ -4787,6 +4962,9 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "ReliabilityLabel": reliability,
 
             "PitchMethod": summary_data.get("PitchMethod", "N/A"),
+            "PraatAdaptiveFloorUsed": summary_data.get("PraatAdaptiveFloorUsed", False),
+            "PraatPitchFloor_Hz": summary_data.get("PraatPitchFloor_Hz", np.nan),
+            "PraatPreliminaryMedianF0_Hz": summary_data.get("PraatPreliminaryMedianF0_Hz", np.nan),
             "ExtentMode": summary_data.get("ExtentMode", "HOE"),
             "ExtentSource": summary_data.get("ExtentSource", "raw"),
 
@@ -6236,9 +6414,14 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         plt.close(fig)
         return save_path
 
-    def _run_cycle_detection(self, t_region, cents_region, options, no_filter=False):
+    def _run_cycle_detection(self, t_region, cents_region, options, no_filter=False, precomputed_filtered=None):
         if no_filter:
             cents_processed = np.asarray(cents_region, dtype=float)
+        elif precomputed_filtered is not None and len(precomputed_filtered) == len(cents_region):
+            # VibratoScope 2.1.0: the band-pass is applied once to the whole
+            # contour and the ROI is sliced afterwards, so ROI boundaries that
+            # fall inside a voiced segment carry no filter transients.
+            cents_processed = np.asarray(precomputed_filtered, dtype=float)
         else:
             cents_processed = preprocess_vibrato_contour(
                 cents_region,
@@ -6259,6 +6442,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             extent_mode=options["extent_mode"],
             extent_source=options["extent_source"],
             rhe_window_size=options["rhe_window_size"],
+            extremum_model=options.get("extremum_model", "shape_adaptive"),
         )
         return cents_processed, peaks, troughs, cycle_times, cycle_extents, t_valid, raw_valid, all_idx
 
@@ -6371,6 +6555,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
 
         reg_result = None
         dyn_result = None
+        dyn_result_for_integrated = None
         integrated_result = None
         profile_result = None
 
@@ -6459,6 +6644,27 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                     options=dyn_options,
                 )
 
+                # 2.1.0: the integrated layer (which yields the published
+                # 2.0.3 Core FM index) is computed from a dynamics run with
+                # the 2.0.3 definitions, so Core FM stays unchanged while the
+                # Dynamics_* outputs use the corrected definitions.
+                dyn_result_for_integrated = dyn_result
+                if bool(self.analysis_options.get("corefm_2_0_3_compatibility", True)):
+                    legacy_options = dict(dyn_options)
+                    legacy_options.update(DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS)
+                    # Core FM definition: "2.0.3+period_sync" (default from
+                    # 2.1.0, adopted by the author after the Core FM
+                    # verification) or "2.0.3" (legacy, published values).
+                    if str(self.analysis_options.get("corefm_definition", "2.0.3+period_sync")) == "2.0.3+period_sync":
+                        legacy_options["period_synchronous_tracks"] = True
+                    dyn_result_for_integrated = analyze_vibrato_dynamics(
+                        reg_t,
+                        reg_f0,
+                        audio_signal=selected_audio,
+                        sr=sr,
+                        options=legacy_options,
+                    )
+
                 dynamics_summary = dynamics_result_to_dict(dyn_result)
                 df_dynamics = pd.DataFrame([dynamics_summary])
                 df_dynamics.to_csv(paths["dynamics_csv"], index=False)
@@ -6496,10 +6702,10 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         # ------------------------------------------------------------
         # Integrated regularity
         # ------------------------------------------------------------
-        if dyn_result is not None:
+        if dyn_result_for_integrated is not None:
             try:
                 integrated_result = analyze_integrated_vibrato_regularity(
-                    dynamics_result=dyn_result,
+                    dynamics_result=dyn_result_for_integrated,
                     regularity_result=reg_result,
                     options={
                         "rolling_window_s": 0.50,
@@ -8944,6 +9150,10 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         all_cycle_params = []
         all_cycle_params_nofilter = []
         region_list = []
+        self.edge_guard_excluded_half_cycles = 0
+        self.full_cycle_windows = []
+        self.cycle_model_regions = []
+        self._full_cycle_contour = None
         for reg_idx, (t_start, t_end) in enumerate(selected_regions):
             mask = (t_uniform >= t_start) & (t_uniform <= t_end)
             t_region = t_uniform[mask]
@@ -8952,7 +9162,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 continue
             region_pitch_mask = (times >= t_start) & (times <= t_end)
             region_pitch = pitch_hz[region_pitch_mask] if np.any(region_pitch_mask) else np.array([])
-            cents_filtered_region, peaks, troughs, _, half_cycle_extents, t_valid, raw_valid, all_idx = self._run_cycle_detection(t_region, cents_region, analysis_options, no_filter=False)
+            cents_filtered_region, peaks, troughs, _, half_cycle_extents, t_valid, raw_valid, all_idx = self._run_cycle_detection(t_region, cents_region, analysis_options, no_filter=False, precomputed_filtered=filtered_global[mask])
             region_peak_path = os.path.join(save_dir, f"{base_name}_analysis_peaks_troughs_region_{reg_idx + 1}.png")
             if diagnostic_figures and len(t_valid) > 0:
                 generated_files.append(
@@ -8968,9 +9178,12 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             if len(all_idx) >= 2:
                 cycle_params = compute_cycle_parameters(t_valid, raw_valid, half_cycle_extents, all_idx, extent_mode=analysis_options["extent_mode"], rhe_window_size=analysis_options["rhe_window_size"])
                 filtered_params = filter_vibrato_cycles(cycle_params, min_half_extent=analysis_options["min_half_extent"], max_half_extent=analysis_options["max_half_extent"], min_rate_hz=analysis_options["min_rate_hz"], max_rate_hz=analysis_options["max_rate_hz"])
+                filtered_params, n_edge = exclude_edge_half_cycles(filtered_params, t_uniform, cents_uniform, guard_periods=float(analysis_options.get("edge_guard_periods", 1.0)))
+                self.edge_guard_excluded_half_cycles += int(n_edge)
             else:
                 filtered_params = []
             if filtered_params:
+                region_full_cycles = self._collect_full_cycles(filtered_params, t_uniform, cents_uniform, all_idx, t_start, t_end, os.path.basename(file_path))
                 for cp in filtered_params:
                     cp["File_Name"] = os.path.basename(file_path)
                     cp["Region_Start"] = t_start
@@ -8978,6 +9191,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 df_region_cycles = create_vibrato_dataframe(filtered_params)
                 region_stats = self._compute_region_stats(df_region_cycles, region_pitch, t_start, t_end, os.path.basename(file_path))
                 if region_stats is not None:
+                    region_stats.update(summarize_full_cycles(region_full_cycles))
                     for cp in filtered_params:
                         cp.update({
                             "Region_Num_Cycles": region_stats["Num_Cycles"],
@@ -9026,6 +9240,18 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                     cents_adjusted = cents_h_centered
                     t_uniform_h, cents_uniform_h = resample_to_uniform_time(t_h, cents_adjusted, new_sr=100, method=analysis_options["resample_method"])
                     if t_uniform_h is not None and cents_uniform_h is not None:
+                        filtered_global_h = preprocess_vibrato_contour(
+                            cents_uniform_h,
+                            fs=100,
+                            lowcut=analysis_options["bandpass_lowcut"],
+                            highcut=analysis_options["bandpass_highcut"],
+                            order=analysis_options["bandpass_order"],
+                            median_kernel_size=analysis_options["median_kernel_size"],
+                            preserve_nans=True,
+                        )
+                        self.edge_guard_excluded_half_cycles = 0
+                        self.full_cycle_windows = []
+                        self.cycle_model_regions = []
                         pitch_times_source = t_h.copy()
                         pitch_values_source = harmonic_pitch / max(int(harmonic_num), 1)
                         all_cycle_params = []
@@ -9039,16 +9265,19 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                                 continue
                             region_pitch_mask = (t_h >= t_start) & (t_h <= t_end)
                             region_pitch = (harmonic_pitch[region_pitch_mask] / max(int(harmonic_num), 1)) if np.any(region_pitch_mask) else np.array([])
-                            cents_filtered_region, peaks, troughs, _, half_cycle_extents, t_valid, raw_valid, all_idx = self._run_cycle_detection(t_region, cents_region, analysis_options, no_filter=False)
+                            cents_filtered_region, peaks, troughs, _, half_cycle_extents, t_valid, raw_valid, all_idx = self._run_cycle_detection(t_region, cents_region, analysis_options, no_filter=False, precomputed_filtered=filtered_global_h[mask])
                             region_peak_path = os.path.join(save_dir, f"{base_name}_analysis_peaks_troughs_harmonic_region_{reg_idx + 1}.png")
                             if generate_figures and len(t_valid) > 0:
                                 generated_files.append(plot_peaks_troughs(t_valid, cents_filtered_region[np.isfinite(cents_filtered_region)], peaks, troughs, save_path=region_peak_path))
                             if len(all_idx) >= 2:
                                 cycle_params = compute_cycle_parameters(t_valid, raw_valid, half_cycle_extents, all_idx, extent_mode=analysis_options["extent_mode"], rhe_window_size=analysis_options["rhe_window_size"])
                                 filtered_params = filter_vibrato_cycles(cycle_params, min_half_extent=analysis_options["min_half_extent"], max_half_extent=analysis_options["max_half_extent"], min_rate_hz=analysis_options["min_rate_hz"], max_rate_hz=analysis_options["max_rate_hz"])
+                                filtered_params, n_edge = exclude_edge_half_cycles(filtered_params, t_uniform_h, cents_uniform_h, guard_periods=float(analysis_options.get("edge_guard_periods", 1.0)))
+                                self.edge_guard_excluded_half_cycles += int(n_edge)
                             else:
                                 filtered_params = []
                             if filtered_params:
+                                region_full_cycles = self._collect_full_cycles(filtered_params, t_uniform_h, cents_uniform_h, all_idx, t_start, t_end, os.path.basename(file_path))
                                 for cp in filtered_params:
                                     cp["File_Name"] = os.path.basename(file_path)
                                     cp["Region_Start"] = t_start
@@ -9057,6 +9286,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                                 df_region_cycles = create_vibrato_dataframe(filtered_params)
                                 region_stats = self._compute_region_stats(df_region_cycles, region_pitch, t_start, t_end, os.path.basename(file_path))
                                 if region_stats is not None:
+                                    region_stats.update(summarize_full_cycles(region_full_cycles))
                                     region_stats["Analysis"] = f"Harmonic {harmonic_num}"
                                     region_list.append(region_stats)
                                 all_cycle_params.extend(filtered_params)
@@ -9197,6 +9427,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "stdev_rfc_smooth": global_stats_smooth.get("stdev_rfc", np.nan),
             "median_rfc_smooth": global_stats_smooth.get("median_rfc", np.nan),
             "Global_Jitter": global_stats.get("jitter", np.nan),
+            "EdgeGuard_Excluded_HalfCycles": int(getattr(self, "edge_guard_excluded_half_cycles", 0)),
             "Global_CV_Rate_%": cv_rate,
             "Global_CV_Extent_%": cv_extent,
             "mean_pitch_hz": mean_pitch,
@@ -9218,6 +9449,31 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "SampEn_Target": target,
             "SampEn_Distance": self.sampen_distance.get(),
             "PitchMethod": self.actual_pitch_method.get(),
+            "PraatAdaptiveFloorUsed": (
+                bool(self.last_praat_adaptive_used)
+                if self.actual_pitch_method.get() == "praat"
+                else False
+            ),
+            "PraatPitchFloor_Hz": (
+                self.last_praat_pitch_floor_hz
+                if self.actual_pitch_method.get() == "praat"
+                else np.nan
+            ),
+            "PraatPreliminaryMedianF0_Hz": (
+                self.last_praat_preliminary_median_f0_hz
+                if self.actual_pitch_method.get() == "praat"
+                else np.nan
+            ),
+            "PYIN_FrameLength_s": (
+                float(__import__("pitch").LAST_PYIN_INFO.get("frame_length_s", np.nan))
+                if self.actual_pitch_method.get() == "yin"
+                else np.nan
+            ),
+            "PYIN_SearchFloor_Hz": (
+                float(__import__("pitch").LAST_PYIN_INFO.get("fmin_used_hz", np.nan))
+                if self.actual_pitch_method.get() == "yin"
+                else np.nan
+            ),
             "ExtentMode": analysis_options["extent_mode"].upper(),
             "ExtentSource": analysis_options["extent_source"],
             "ResampleMethod": analysis_options["resample_method"],
@@ -9261,6 +9517,23 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             except Exception:
                 pass
 
+        self._apply_full_cycle_summary(summary_data, analysis_options, paths)
+        try:
+            summary_data.update(noise_floor_for_regions(
+                pitch_times_source, pitch_values_source, selected_regions,
+                summary_data.get("mean_extent_unsmoothed", np.nan),
+            ))
+        except Exception as exc:
+            print(f"[WARN] F0 noise-floor diagnostic failed: {exc}")
+        # Web 0.9.9 Core FM, reported separately. The published 2.0.3 Core FM
+        # (Integrated_* fields) is unchanged and remains the primary index.
+        try:
+            summary_data.update(compute_web_corefm(
+                list(getattr(self, "full_cycle_windows", []) or []),
+                pitch_times_source, pitch_values_source, selected_regions,
+            ))
+        except Exception as exc:
+            print(f"[WARN] Web 0.9.9 Core FM failed: {exc}")
         summary_data["ROI_InterpretationNote"] = self._build_roi_interpretation_note(summary_data)
 
         df_avg = pd.DataFrame([{**summary_data, "File_Name": os.path.basename(file_path)}])

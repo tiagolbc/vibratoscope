@@ -591,7 +591,9 @@ def sample_entropy_acosta(
             return np.max(np.abs(a - b), axis=1)
 
     def _phi(m_len: int) -> float:
-        patterns = np.array([x[i:i + m_len] for i in range(len(x) - m_len + 1)], dtype=float)
+        # Richman & Moorman (2000): the same N - m templates are used for
+        # lengths m and m + 1 (VibratoScope 2.1.0; previously N - m_len + 1).
+        patterns = np.array([x[i:i + m_len] for i in range(len(x) - m)], dtype=float)
         n_patterns = patterns.shape[0]
         if n_patterns < 2:
             return 0.0
@@ -1230,6 +1232,13 @@ def fit_batch_regularity_pca(
     # PCA via SVD
     U, S, VT = np.linalg.svd(Z, full_matrices=False)
     loadings = VT.T
+    # 2.1.0: deterministic sign. SVD returns each component with an
+    # arbitrary sign, so PC scores could flip between batches or library
+    # versions. The loading with the largest absolute value is made
+    # positive (the convention of scikit-learn's svd_flip on components).
+    signs = np.sign(loadings[np.argmax(np.abs(loadings), axis=0), np.arange(loadings.shape[1])])
+    signs[signs == 0] = 1.0
+    loadings = loadings * signs
     scores = Z @ loadings
     explained_variance = (S ** 2) / (Z.shape[0] - 1)
     explained_variance_ratio = explained_variance / np.sum(explained_variance)
