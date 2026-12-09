@@ -1,0 +1,57 @@
+# Builds VibratoScope for Windows (installer) and macOS (Apple Silicon and Intel DMG)
+# on GitHub's servers. Author: Tiago Lima Bicalho Cruz.
+# Runs on pushes to the 2.1.0 development branch and on tags v2.*. "Run workflow" in the
+# Actions tab appears once this file is on the default branch. The Setup and DMG files
+# are downloadable artifacts of the run; nothing is published as a release here.
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["claude/project-thread-q69ugf"]
+    tags: ["v2.*"]
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]   # arm64 (Apple Silicon), x86_64 (Intel)
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build app and DMG
+        run: |
+          chmod +x packaging/build_macos.sh
+          ./packaging/build_macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VibratoScope_macOS_${{ matrix.os }}
+          path: dist/*.dmg
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build exe and installer
+        shell: pwsh
+        run: |
+          python -m pip install -r requirements.txt pyinstaller
+          python tests\validation_suite.py
+          python tests\validation_audit_2_1.py
+          python -m PyInstaller --noconfirm --clean packaging\vibratoscope_windows.spec
+          & "dist\VibratoScope\VibratoScope.exe" --selftest "$env:RUNNER_TEMP\selftest.json" | Out-Null
+          if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP\selftest.json"; throw "Self-test failed" }
+          Get-Content "$env:RUNNER_TEMP\selftest.json"
+          choco install nsis -y
+          & "C:\Program Files (x86)\NSIS\makensis.exe" installer\VibratoScope_Installer.nsi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VibratoScope_Windows
+          path: dist/*_Setup.exe
