@@ -5,7 +5,9 @@
 set -e
 cd "$(dirname "$0")/.."
 VERSION="2.1.0"
-python3 -m pip install -r requirements.txt pyinstaller pillow
+# numba/llvmlite no longer publish macOS Intel wheels for their newest releases;
+# --only-binary makes pip pick the newest version that has a wheel for this platform.
+python3 -m pip install --only-binary=numba,llvmlite -r requirements.txt pyinstaller pillow
 python3 tests/validation_suite.py
 python3 tests/validation_audit_2_1.py
 python3 -m PyInstaller --noconfirm --clean packaging/vibratoscope_macos.spec
