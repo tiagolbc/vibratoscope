@@ -95,6 +95,9 @@ VIBRATO_DYNAMICS_DEFAULTS: Dict[str, float | str | bool] = {
     "rate_savgol_ms": 161.0,
     "rate_savgol_polyorder": 2,
     "cycle_synchronous_smoothing": True,
+    # Core FM verification candidate definition (off by default; see
+    # DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS and the GUI corefm_definition).
+    "period_synchronous_tracks": False,
     "stable_stats_exclude_edge_guard": True,
     "rfc_within_cycle": True,
 
@@ -151,6 +154,7 @@ VIBRATO_DYNAMICS_DEFAULTS: Dict[str, float | str | bool] = {
 # unchanged, the GUI computes the integrated layer from a dynamics run with
 # these options, while the Dynamics_* outputs use the 2.1.0 corrections.
 DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS: Dict[str, float | str | bool] = {
+    "period_synchronous_tracks": False,
     "cycle_synchronous_smoothing": False,
     "stable_stats_exclude_edge_guard": False,
     "rfc_within_cycle": False,
@@ -1590,6 +1594,24 @@ def extract_vibrato_dynamics(
         extent_for_smoothing, extent_window, int(opts["extent_savgol_polyorder"])
     )
 
+    # Core FM verification (2026-12): optional period-synchronous tracks.
+    # dynamic_rate and dynamic_extent become centred one-period moving
+    # averages of the raw analytic rate and gain-corrected envelope (edge
+    # padded).  The Savitzky-Golay rate is kept for phase-slip continuity.
+    savgol_rate_for_slips = None
+    if bool(opts.get("period_synchronous_tracks", False)):
+        savgol_rate_for_slips = dynamic_rate.copy()
+        finite_rate = rate_raw[np.isfinite(rate_raw)]
+        n_period = int(round(fs / float(np.median(finite_rate)))) if finite_rate.size and np.median(finite_rate) > 0 else 0
+        if n_period >= 3:
+            def _period_mean(x):
+                x = _nan_interp_1d(np.asarray(x, dtype=float))
+                half = n_period // 2
+                xp = np.pad(x, (half, n_period - 1 - half), mode="edge")
+                return np.convolve(xp, np.ones(n_period) / n_period, mode="valid")
+            dynamic_rate = _period_mean(rate_raw)
+            dynamic_extent = _period_mean(extent_for_smoothing)
+
     # 2.1.0: cycle-synchronous smoothing.  For a non-sinusoidal (periodic but
     # asymmetric) vibrato waveform, the analytic-signal envelope and
     # instantaneous frequency oscillate at the vibrato rate itself; the
@@ -1597,7 +1619,7 @@ def extract_vibrato_dynamics(
     # reported as rate/extent instability.  A centred moving average of one
     # vibrato period removes ripple at the vibrato rate and its harmonics
     # while leaving the mean rate and extent unchanged.
-    if bool(opts.get("cycle_synchronous_smoothing", True)):
+    if bool(opts.get("cycle_synchronous_smoothing", True)) and not bool(opts.get("period_synchronous_tracks", False)):
         period_samples = _cycle_period_samples(rate_raw, valid, fs, opts)
         if period_samples >= 3:
             dynamic_rate = _nan_moving_average(dynamic_rate, period_samples)
@@ -1631,6 +1653,9 @@ def extract_vibrato_dynamics(
     dynamic_rate[(dynamic_rate < low * 0.5) | (dynamic_rate > high * 1.5)] = np.nan
     dynamic_rfc[~np.isfinite(dynamic_rate)] = np.nan
     dynamic_abs_rfc[~np.isfinite(dynamic_rate)] = np.nan
+    if savgol_rate_for_slips is not None:
+        savgol_rate_for_slips[~valid] = np.nan
+        savgol_rate_for_slips[(savgol_rate_for_slips < low * 0.5) | (savgol_rate_for_slips > high * 1.5)] = np.nan
 
     # 6) Modulation energy is based on a normalized dynamic extent envelope.
     modulation_energy = _normalize_01(dynamic_extent)
@@ -1686,6 +1711,7 @@ def extract_vibrato_dynamics(
         "vibrato_component_cents": vibrato_component,
         "dynamic_extent_cents": dynamic_extent,
         "dynamic_rate_hz": dynamic_rate,
+        "savgol_rate_for_slips_hz": savgol_rate_for_slips,
         "dynamic_rfc_cents_per_s": dynamic_rfc,
         "dynamic_abs_rfc_cents_per_s": dynamic_abs_rfc,
         "modulation_energy": modulation_energy,
@@ -2597,7 +2623,10 @@ def analyze_vibrato_dynamics(
     # one-period mean rate by 50%, hence the 0.40 relative default.
     raw_rate_for_slips = dyn["instantaneous_rate_raw_hz"]
     slip_reference_rate = rate
-    if bool(opts.get("cycle_synchronous_smoothing", True)):
+    if dyn.get("savgol_rate_for_slips_hz") is not None:
+        # period_synchronous_tracks: phase-slip continuity as in 2.0.3.
+        slip_reference_rate = dyn["savgol_rate_for_slips_hz"]
+    elif bool(opts.get("cycle_synchronous_smoothing", True)):
         valid_raw = np.isfinite(raw_rate_for_slips)
         period_samples = _cycle_period_samples(raw_rate_for_slips, valid_raw, fs, opts)
         if period_samples >= 3:
