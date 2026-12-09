@@ -335,6 +335,12 @@ The published Core FM index is computed by the integrated-regularity layer from 
 - **Change.** Missing components are drawn at zero and labelled "n/a". The regularity bar reads "N/A".
 - **Note.** The module is display-only and computes no new measures.
 
+### C24. Analysis Options dialog: yes/no options reset to "no" (`gui_pyside6_fixed.py`)
+
+- **Problem.** Yes/no options are stored as booleans. When the dialog opened, it looked for the text "True" among the items "no" and "yes", found none and showed the first item, "no". Research Mode opens the dialog again before each analysis, so confirming it switched off source-filter AM/FM, the Research Profile and modulation shape, even after the user had enabled them. In 2.1.0 before this fix, these modules therefore ran only if the user selected "yes" again in the dialog shown at analysis time.
+- **Change.** Boolean values are shown as "yes" or "no" when the dialog opens.
+- **Result.** With the three modules enabled, reopening and confirming the dialog keeps them enabled; with them disabled, they stay disabled. No analysis code changed.
+
 ## Open suggestion (not adopted)
 
 - **Dynamic-extent gain compensation near the band edge** (`vibrato_dynamics._dynamic_extent_preprocessing_gain`). Near the 2 Hz edge of the band-pass, the dynamic extent is divided by the filter gain. The only lower limit on that gain is `dynamic_extent_gain_floor` = 0.15, so extent can be amplified up to 6.7 times. In the Core FM real-note corpus (906 notes), three notes have a median dynamic extent above 200 cents, and one is above 1,300 cents. A higher floor, for example 0.25, would limit this. This is not a confirmed error in Core FM, and the default is unchanged pending validation on real notes.
@@ -351,7 +357,7 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
 ## Regression checks
 
 - `tests/validation_suite.py`: the 8 checks from 2.0.2 still pass.
-- `tests/validation_audit_2_1.py`: 19 checks cover the following:
+- `tests/validation_audit_2_1.py`: 20 checks cover the following:
   - sine rate and CV after the edge guard;
   - extent, rate, CV, same-anchor jitter and duration asymmetry for the 25 % rise;
   - split-trough timing;
@@ -368,7 +374,8 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
   - Research Profile rate, drift and rate trend;
   - dynamics statistics, RFC and phase slips (C18-C20);
   - the 2.0.3 dynamics compatibility options and the period-synchronous Core FM (C21);
-  - modulation-shape frequency and asymmetry (C22).
+  - modulation-shape frequency and asymmetry (C22);
+  - yes/no options kept when the Analysis Options dialog is reopened (C24).
 
 ## Options that restore earlier behaviour
 
