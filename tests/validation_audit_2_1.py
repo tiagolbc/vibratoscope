@@ -292,6 +292,54 @@ def test_research_profile_rate_drift_and_trend():
     assert r.rate_trend_label == "monotonic_increase", r.rate_trend_label
 
 
+def _dynamics(contour_cents, options=None, seconds=3.0):
+    import io
+    import contextlib
+    import vibrato_dynamics as vd
+    t = np.arange(0.0, seconds, 0.01)
+    f0 = 220.0 * 2.0 ** (contour_cents(t) / 1200.0)
+    with contextlib.redirect_stdout(io.StringIO()):
+        return vd.analyze_vibrato_dynamics(t, f0, options=options), t
+
+
+def test_dynamics_stationary_and_asymmetric():
+    # C18-C20: stable statistics, RFC and phase-slip detection.
+    sine = lambda t: 50.0 * np.sin(2 * np.pi * 5.5 * t)
+    r, _ = _dynamics(sine)
+    assert abs(r.stable_mean_rate_hz - 5.5) < 0.02
+    assert abs(r.stable_mean_extent_cents - 50.0) < 1.0
+    assert r.stable_cv_rate_percent < 1.0 and r.stable_cv_extent_percent < 1.5
+    assert abs(r.stable_mean_abs_rfc_cents_per_s - 4 * 50 * 5.5) / 1100.0 < 0.04
+    h2 = lambda t: 50.0 * (np.cos(2 * np.pi * 5.5 * t) + 0.3 * np.cos(4 * np.pi * 5.5 * t))
+    r, _ = _dynamics(h2)
+    assert r.stable_cv_rate_percent < 3.0 and r.stability_index > 90.0
+    assert r.phase_slip_count == 0
+    half_slip = lambda t: 50.0 * np.sin(2 * np.pi * 5.5 * t + np.pi * (t > 1.5))
+    r, _ = _dynamics(half_slip)
+    assert r.phase_slip_count >= 1
+
+
+def test_dynamics_2_0_3_compatibility_options():
+    import vibrato_dynamics as vd
+    h2 = lambda t: 50.0 * (np.cos(2 * np.pi * 5.5 * t) + 0.3 * np.cos(4 * np.pi * 5.5 * t))
+    r, _ = _dynamics(h2, options=dict(vd.DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS))
+    # 2.0.3 definitions report this periodic waveform as unstable.
+    assert r.stable_cv_rate_percent > 10.0
+
+
+def test_modulation_shape_frequency_and_asymmetry():
+    # C21-C22: grid stretch of the modulation spectrum and edge asymmetry.
+    import vibrato_modulation_shape as vms
+    t = np.arange(0.0, 3.0, 0.01)
+    for f in (4.1, 5.5, 7.7):
+        spec = vms.compute_modulation_spectrum(t, 50.0 * np.sin(2 * np.pi * f * t))
+        assert abs(spec["dominant_mod_freq_hz"] - f) < 0.005
+    r, _ = _dynamics(lambda tt: 50.0 * np.sin(2 * np.pi * 5.5 * tt))
+    shape = vms.analyze_modulation_shape_from_dynamics(r)
+    assert shape.pos_neg_asymmetry_percent < 1.5
+    assert shape.shape_label == "sinusoidal_like"
+
+
 def main():
     tests = [
         test_sine_full_cycle_and_edges,
@@ -309,6 +357,9 @@ def main():
         test_amfm_no_am,
         test_regularity_pca_matches_reference,
         test_research_profile_rate_drift_and_trend,
+        test_dynamics_stationary_and_asymmetric,
+        test_dynamics_2_0_3_compatibility_options,
+        test_modulation_shape_frequency_and_asymmetry,
     ]
     for test in tests:
         test()
