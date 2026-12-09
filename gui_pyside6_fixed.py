@@ -6652,9 +6652,10 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 if bool(self.analysis_options.get("corefm_2_0_3_compatibility", True)):
                     legacy_options = dict(dyn_options)
                     legacy_options.update(DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS)
-                    # "2.0.3" (published) or "2.0.3+period_sync" (candidate
-                    # definition from the Core FM verification).
-                    if str(self.analysis_options.get("corefm_definition", "2.0.3")) == "2.0.3+period_sync":
+                    # Core FM definition: "2.0.3+period_sync" (default from
+                    # 2.1.0, adopted by the author after the Core FM
+                    # verification) or "2.0.3" (legacy, published values).
+                    if str(self.analysis_options.get("corefm_definition", "2.0.3+period_sync")) == "2.0.3+period_sync":
                         legacy_options["period_synchronous_tracks"] = True
                     dyn_result_for_integrated = analyze_vibrato_dynamics(
                         reg_t,
