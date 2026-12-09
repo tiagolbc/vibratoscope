@@ -358,6 +358,24 @@ def test_corefm_period_synchronous_default():
     assert scores[0] < 60.0 and scores[1] > 90.0
 
 
+def test_options_dialog_keeps_enabled_modules():
+    # C24: yes/no options stored as booleans must survive reopening the
+    # Analysis Options dialog (they were reset to "no" before 2.1.0 release).
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QWidget
+    app = QApplication.instance() or QApplication([])
+    import gui_pyside6_fixed as g
+    opts = g.VibratoGUI.get_default_analysis_options(SimpleNamespace())
+    keys = ["enable_source_filter_amfm", "enable_research_profile", "enable_modulation_shape"]
+    parent = QWidget()
+    for value in (True, False):
+        opts.update({k: value for k in keys})
+        dialog = g.AnalysisOptionsDialog(parent, opts)
+        dialog.on_ok()
+        assert all(dialog.result[k] is value for k in keys)
+
+
 def main():
     tests = [
         test_sine_full_cycle_and_edges,
@@ -379,6 +397,7 @@ def main():
         test_dynamics_2_0_3_compatibility_options,
         test_modulation_shape_frequency_and_asymmetry,
         test_corefm_period_synchronous_default,
+        test_options_dialog_keeps_enabled_modules,
     ]
     for test in tests:
         test()

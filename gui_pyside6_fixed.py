@@ -1289,7 +1289,12 @@ class AnalysisOptionsDialog(QDialog):
         def add_combo(key, label, values):
             w = QComboBox()
             w.addItems([str(v) for v in values])
-            current = str(initial_options.get(key, values[0]))
+            raw_current = initial_options.get(key, values[0])
+            # Yes/no options are stored as booleans; str(True) is "True",
+            # which matched no item and silently reset the combo to "no".
+            if isinstance(raw_current, (bool, np.bool_)):
+                raw_current = "yes" if raw_current else "no"
+            current = str(raw_current)
             idx = w.findText(current)
             if idx >= 0:
                 w.setCurrentIndex(idx)
