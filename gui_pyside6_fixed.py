@@ -74,6 +74,7 @@ except ImportError as exc:
 from pitch import (
     load_audio,
     extract_pitch_with_praat,
+    extract_pitch_with_praat_adaptive,
     extract_pitch_with_yin,
     extract_pitch_with_hps,
     extract_pitch_with_reaper,
@@ -1531,6 +1532,9 @@ class VibratoGUI(QMainWindow):
         self.alternative_used = False
         self.harmonic_used = None
         self.harmonic_frequency = None
+        self.last_praat_adaptive_used = False
+        self.last_praat_pitch_floor_hz = np.nan
+        self.last_praat_preliminary_median_f0_hz = np.nan
         self.analysis_options = self.get_default_analysis_options()
         self._apply_app_mode_analysis_preset()
 
@@ -3899,6 +3903,9 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         self.alternative_used = False
         self.harmonic_used = None
         self.harmonic_frequency = None
+        self.last_praat_adaptive_used = False
+        self.last_praat_pitch_floor_hz = np.nan
+        self.last_praat_preliminary_median_f0_hz = np.nan
         self.actual_pitch_method.set("praat")
         self.ax.clear()
         self._apply_matplotlib_dark_theme()
@@ -3970,7 +3977,24 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         method = self.pitch_method.get().strip().lower()
         if method == "praat":
             try:
-                times, pitch_hz = extract_pitch_with_praat(file_path, fmin=fmin, fmax=fmax)
+                if self.user_mode:
+                    times, pitch_hz, praat_info = extract_pitch_with_praat_adaptive(
+                        file_path,
+                        fmin=fmin,
+                        fmax=fmax,
+                        floor_factor=0.75,
+                        return_info=True,
+                    )
+                    self.last_praat_adaptive_used = bool(praat_info.get("adaptive_used", False))
+                    self.last_praat_pitch_floor_hz = float(praat_info.get("final_floor_hz", fmin))
+                    self.last_praat_preliminary_median_f0_hz = float(
+                        praat_info.get("preliminary_median_f0_hz", np.nan)
+                    )
+                else:
+                    times, pitch_hz = extract_pitch_with_praat(file_path, fmin=fmin, fmax=fmax)
+                    self.last_praat_adaptive_used = False
+                    self.last_praat_pitch_floor_hz = float(fmin)
+                    self.last_praat_preliminary_median_f0_hz = np.nan
                 self.actual_pitch_method.set("praat")
                 return times, np.asarray(pitch_hz, dtype=float)
             except Exception as exc:
@@ -4012,17 +4036,28 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         self.actual_pitch_method.set("yin")
         return times, np.asarray(pitch_hz, dtype=float)
 
-    def _repair_pitch_time_axis(self, times, pitch_hz, duration_s=None, force=False):
-        """
-        Repair only the pitch time axis when a local Praat/Parselmouth
-        environment returns a time vector that cannot be used for resampling.
+    def _pitch_time_step_for_current_method(self):
+        """Return the configured frame step for the active pitch backend."""
+        method = str(self.actual_pitch_method.get()).strip().lower()
+        if method in {"praat", "yin"}:
+            return 0.005
+        if method == "hps":
+            return 0.010
+        if method == "sfeeds":
+            return 0.0033
+        return None
 
-        This does not alter pitch values. It only rebuilds the time axis when
-        the original time vector is missing, mismatched, collapsed, shifted, or
-        incompatible with the real audio duration.
+    def _repair_pitch_time_axis(self, times, pitch_hz, duration_s=None, force=False):
+        """Repair an unusable pitch time axis without stretching valid data.
+
+        Native extractor times are always preserved when they are finite,
+        aligned with the pitch vector, and strictly increasing. If repair is
+        unavoidable, the function uses the backend frame step and centers the
+        reconstructed frame support within the audio duration. It never maps
+        frame centers to both audio endpoints with ``linspace``.
         """
-        pitch = np.asarray(pitch_hz, dtype=float)
-        t = np.asarray(times, dtype=float)
+        pitch = np.asarray(pitch_hz, dtype=float).ravel()
+        t = np.asarray(times, dtype=float).ravel()
 
         if pitch.size == 0:
             return t
@@ -4041,50 +4076,59 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         except Exception:
             duration_s = None
 
-        if force:
-            if duration_s is not None:
-                return np.linspace(0.0, duration_s, pitch.size)
-            return np.arange(pitch.size, dtype=float) / 100.0
-
-        bad_time = False
-
-        if t.size != pitch.size:
-            bad_time = True
-        else:
+        valid_native = False
+        if not force and t.size == pitch.size:
             finite_t = np.isfinite(t)
-            if np.sum(finite_t) < 2:
-                bad_time = True
-            else:
+            if np.sum(finite_t) >= 2:
                 tv = t[finite_t]
-                t_min = float(np.nanmin(tv))
-                t_max = float(np.nanmax(tv))
-                span = t_max - t_min
+                diffs = np.diff(tv)
+                valid_native = (
+                    np.all(diffs > 0)
+                    and np.isfinite(tv[0])
+                    and np.isfinite(tv[-1])
+                )
+                if valid_native and duration_s is not None:
+                    span = float(tv[-1] - tv[0])
+                    valid_native = (
+                        span > 0.25 * duration_s
+                        and span < 1.50 * duration_s
+                        and tv[0] >= -0.05 * duration_s
+                        and tv[-1] <= 1.25 * duration_s
+                    )
 
-                if not np.isfinite(span) or span <= 0:
-                    bad_time = True
-
-                if duration_s is not None and np.isfinite(span):
-                    if span < 0.25 * duration_s:
-                        bad_time = True
-                    if span > 1.50 * duration_s:
-                        bad_time = True
-                    if t_min < -0.05 * duration_s:
-                        bad_time = True
-                    if t_max > 1.25 * duration_s:
-                        bad_time = True
-
-        if not bad_time:
+        if valid_native:
             return t
 
-        if duration_s is not None:
-            print(
-                "[WARN] Repairing pitch time axis for analysis "
-                f"(n={pitch.size}, duration={duration_s:.3f}s)."
-            )
-            return np.linspace(0.0, duration_s, pitch.size)
+        step = None
+        finite_t = t[np.isfinite(t)] if t.size else np.array([], dtype=float)
+        if finite_t.size >= 2:
+            diffs = np.diff(finite_t)
+            diffs = diffs[np.isfinite(diffs) & (diffs > 0)]
+            if diffs.size:
+                step = float(np.nanmedian(diffs))
 
-        print("[WARN] Repairing pitch time axis for analysis using 100 Hz fallback.")
-        return np.arange(pitch.size, dtype=float) / 100.0
+        if step is None or not np.isfinite(step) or step <= 0:
+            step = self._pitch_time_step_for_current_method()
+
+        if step is None or not np.isfinite(step) or step <= 0:
+            if duration_s is not None:
+                step = duration_s / float(max(1, pitch.size))
+            else:
+                step = 0.01
+
+        support_span = step * float(max(0, pitch.size - 1))
+        if duration_s is not None:
+            start_time = max(0.0, 0.5 * (duration_s - support_span))
+            if start_time + support_span > duration_s + max(1e-9, 0.5 * step):
+                start_time = 0.0
+        else:
+            start_time = 0.0
+
+        print(
+            "[WARN] Repairing pitch time axis without endpoint stretching "
+            f"(n={pitch.size}, step={step:.6f}s, start={start_time:.6f}s)."
+        )
+        return start_time + np.arange(pitch.size, dtype=float) * step
 
     def _prepare_centered_pitch_contour(self, times, pitch_hz, duration_s=None):
         threshold = float(self.analysis_options.get("outlier_threshold", 5.0))
@@ -4787,6 +4831,9 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "ReliabilityLabel": reliability,
 
             "PitchMethod": summary_data.get("PitchMethod", "N/A"),
+            "PraatAdaptiveFloorUsed": summary_data.get("PraatAdaptiveFloorUsed", False),
+            "PraatPitchFloor_Hz": summary_data.get("PraatPitchFloor_Hz", np.nan),
+            "PraatPreliminaryMedianF0_Hz": summary_data.get("PraatPreliminaryMedianF0_Hz", np.nan),
             "ExtentMode": summary_data.get("ExtentMode", "HOE"),
             "ExtentSource": summary_data.get("ExtentSource", "raw"),
 
@@ -9218,6 +9265,21 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "SampEn_Target": target,
             "SampEn_Distance": self.sampen_distance.get(),
             "PitchMethod": self.actual_pitch_method.get(),
+            "PraatAdaptiveFloorUsed": (
+                bool(self.last_praat_adaptive_used)
+                if self.actual_pitch_method.get() == "praat"
+                else False
+            ),
+            "PraatPitchFloor_Hz": (
+                self.last_praat_pitch_floor_hz
+                if self.actual_pitch_method.get() == "praat"
+                else np.nan
+            ),
+            "PraatPreliminaryMedianF0_Hz": (
+                self.last_praat_preliminary_median_f0_hz
+                if self.actual_pitch_method.get() == "praat"
+                else np.nan
+            ),
             "ExtentMode": analysis_options["extent_mode"].upper(),
             "ExtentSource": analysis_options["extent_source"],
             "ResampleMethod": analysis_options["resample_method"],

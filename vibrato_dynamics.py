@@ -616,18 +616,37 @@ def _butter_filter(
 
 
 def _normalize_01(x: np.ndarray) -> np.ndarray:
-    """Normalize to 0-1 range with NaN safety."""
+    """
+    Normalize a non-negative modulation envelope to 0-1 robustly.
+
+    The previous min-max normalization used the absolute maximum of the
+    dynamic-extent track. Short boundary transients could therefore dominate
+    the scale and push an otherwise constant interior vibrato below the active
+    threshold used by the stable-state detector.
+
+    A robust upper reference (75th percentile) keeps the stable interior near
+    1.0 while still allowing genuine low-amplitude onset/release regions to
+    remain below the activity threshold. Values above the reference are clipped
+    to 1.0, so isolated edge overshoots cannot rescale the whole excerpt.
+    """
     x = _as_float_array(x)
     out = np.full_like(x, np.nan, dtype=float)
     valid = np.isfinite(x)
     if not np.any(valid):
         return out
-    xmin = np.nanmin(x[valid])
-    xmax = np.nanmax(x[valid])
-    if xmax <= xmin:
+
+    x_valid = np.maximum(x[valid], 0.0)
+    reference = float(np.nanpercentile(x_valid, 75.0))
+
+    if not np.isfinite(reference) or reference <= np.finfo(float).eps:
+        reference = float(np.nanmedian(x_valid))
+    if not np.isfinite(reference) or reference <= np.finfo(float).eps:
+        reference = float(np.nanmax(x_valid))
+    if not np.isfinite(reference) or reference <= np.finfo(float).eps:
         out[valid] = 0.0
         return out
-    out[valid] = (x[valid] - xmin) / (xmax - xmin)
+
+    out[valid] = np.clip(x_valid / reference, 0.0, 1.0)
     return out
 
 
@@ -2667,6 +2686,17 @@ def analyze_vibrato_dynamics(
 
 def dynamics_result_to_dict(result: VibratoDynamicsResult) -> Dict[str, float | str | bool]:
     """Flatten a dynamics result to a CSV-friendly dictionary."""
+    stable_mask = np.asarray(result.stable_mask, dtype=bool)
+    dynamic_rate = np.asarray(result.dynamic_rate_hz, dtype=float)
+    dynamic_extent = np.asarray(result.dynamic_extent_cents, dtype=float)
+    valid_dynamic = np.isfinite(dynamic_rate) & np.isfinite(dynamic_extent)
+    n_valid_dynamic = int(np.sum(valid_dynamic))
+    stable_core_ratio = (
+        float(np.sum(stable_mask & valid_dynamic) / n_valid_dynamic)
+        if n_valid_dynamic > 0 and stable_mask.size == valid_dynamic.size
+        else np.nan
+    )
+
     return {
         "Dynamics_ExcerptKind": result.excerpt_kind,
         "Dynamics_OnsetPresent": result.onset_present,
@@ -2690,6 +2720,7 @@ def dynamics_result_to_dict(result: VibratoDynamicsResult) -> Dict[str, float | 
         "Dynamics_DriftRate_cents_per_s": result.drift_rate_cents_per_s,
         "Dynamics_FragmentationIndex": result.fragmentation_index,
         "Dynamics_StabilityIndex": result.stability_index,
+        "Dynamics_StableCoreRatio": stable_core_ratio,
         "Dynamics_DynamicRangeExtent_cents": result.dynamic_range_extent_cents,
         "Dynamics_DynamicRangeRate_Hz": result.dynamic_range_rate_hz,
         "Dynamics_StableMeanAbsRFC_cents_per_s": result.stable_mean_abs_rfc_cents_per_s,
