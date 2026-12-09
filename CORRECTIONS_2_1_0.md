@@ -262,6 +262,65 @@ This is a port of the Web 0.9.9 codebook.
 - **Note.** The overall profile label still follows the extent trend.
 - **Remaining limitation.** The Research Profile reads extrema on its own 2-15 Hz component, so HoE for the 25 % rise shape is 43.2 cents (core pipeline: 47.1).
 
+### C18. Dynamics: stable-region statistics (`vibrato_dynamics.py`)
+
+- **Problem 1: shape ripple.** The dynamic rate and extent are the instantaneous frequency and envelope of the analytic signal. For a periodic but non-sinusoidal contour, both oscillate at the vibrato rate. The Savitzky-Golay smoothers (161 ms and 121 ms) kept part of that ripple. For cos(x) + 0.3 cos(2x) at 5.5 Hz, the stable CV of rate was 15.7 %, the CV of extent 18.7 % and the stability index 48.6, although the contour is perfectly periodic.
+- **Problem 2: edge transients.** The analytic signal has transients within about two vibrato cycles of the excerpt edges. These samples entered the stable-region statistics. For a pure 5.5 Hz sinusoid (3 s), the stable CV of rate was 4.2 % and the stability index 85.6.
+- **Change.**
+  - Rate and extent tracks are additionally smoothed by a centred moving average of one vibrato period. The period comes from the median instantaneous rate of the central half of the excerpt.
+  - Stable-region statistics exclude the edge guard (two cycles, at least 0.18 s), which was already used for onset and release detection, whenever at least `min_stable_duration_s` of interior samples remain.
+- **Result.**
+  - Pure sinusoid: rate 5.503 Hz, CV of rate 0.49 %, CV of extent 0.73 %, stability index 97.7.
+  - cos(x) + 0.3 cos(2x): CV of rate 1.39 %, CV of extent 1.82 %, stability index 94.3.
+  - Onset (0.69 s) and steady-start times of a synthetic episode were unchanged.
+- **Definition note.** Dynamic extent is the amplitude of the band-limited analytic envelope. For a non-sinusoidal shape it follows the fundamental of the modulation: 40.5 cents for a triangle with a 50-cent half-extent (8/π² x 50).
+
+### C19. Dynamics: rate of frequency change (`vibrato_dynamics.py`)
+
+- **Problem.** RFC was smoothed with the 161 ms rate window, about one vibrato period. For a 5.5 Hz, 50-cent sinusoid, mean |RFC| was 872 cents/s (true 4 x 50 x 5.5 = 1100) and peak |RFC| 1376 cents/s (true 1728), both about -20 %. For a contour with a 25 % rise fraction, the rise/fall RFC symmetry was 92.9 % (true 33 %).
+- **Change.** RFC is the derivative of the vibrato component, corrected by the known gain of the preprocessing chain at the local rate, without further smoothing.
+- **Result.** Mean |RFC| 1079 cents/s (-1.9 %), peak 1697 cents/s (-1.8 %). The rise/fall symmetry for the 25 % rise is 54.6 %.
+- **Remaining limitation.** The 2-15 Hz band-pass removes harmonics of strongly asymmetric shapes, so rise/fall RFC symmetry remains biased towards 100 %.
+- **Definition note.** `Dynamics_StableCVRFC_%` is the CV of instantaneous |RFC| samples. It describes the waveform, not cycle-to-cycle stability: it equals 48.3 % for any pure sinusoid.
+
+### C20. Dynamics: phase-slip detection (`vibrato_dynamics.py`)
+
+- **Problem.** Slips were counted where the raw instantaneous rate departed from the smoothed rate by more than max(2 Hz, 50 %). For periodic non-sinusoidal shapes, the raw rate oscillates within each cycle, which produced false slips: one slip and continuity 95.9 for the 25 % rise shape. A half-cycle phase jump in a sinusoid was not detected.
+- **Change.**
+  - The raw rate is averaged over one vibrato period. This keeps the phase advance of each cycle, which a slip changes, and removes within-cycle ripple.
+  - The reference is a running median of that averaged rate over five periods.
+  - Edge-guard samples are excluded.
+  - The relative threshold is 0.40 (was 0.50), because a half-cycle slip raises the one-period mean rate by exactly 50 %.
+- **Result.**
+  - Sinusoid, cos(x) + 0.3 cos(2x) and the 25 % rise: 0 slips, continuity 99.1 to 99.9.
+  - Half-cycle phase jump: 1 slip, continuity 78.2.
+  - A 0.2 s rate stall: 1 slip, continuity 68.5.
+  - Smooth rate jitter: 0 slips.
+
+### C21. Core FM kept at 2.0.3 under C18-C20 (`vibrato_dynamics.py`, `gui_pyside6_fixed.py`)
+
+The published Core FM index is computed by the integrated-regularity layer from a dynamics result, so C18-C20 would change it. To keep the published 2.0.3 Core FM unchanged, the GUI computes the integrated layer from a second dynamics run with `DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS`. All `Integrated_*` outputs therefore keep the 2.0.3 definitions, and the `Dynamics_*` outputs use the 2.1.0 definitions. On four synthetic contours and seven synthetic WAV files, every integrated output, including `Integrated_CoreFMRegularityIndex`, is identical to the value before C18-C20. GUI option: `corefm_2_0_3_compatibility` (default True).
+
+### C22. Modulation shape: frequency grid and asymmetry (`vibrato_modulation_shape.py`)
+
+- **Problem 1: frequency grid.** The spectrum was computed on a grid of floor((t1 - t0) x fs) + 1 samples spread with `linspace`. When the product fell just below an integer in floating point (for example 2.99 x 100 = 298.999...), one sample was lost and the grid was stretched. The dominant modulation frequency was 5.518 Hz for a 5.5 Hz sinusoid (+0.34 %), and this bias was present in GUI analyses.
+- **Problem 2: asymmetry.** Asymmetry descriptors were computed on the whole residual contour, including partial cycles, on the 100 Hz grid. For a pure sinusoid this gave a positive/negative asymmetry of 3.4 %.
+- **Change.**
+  - The grid now has exact 1/fs spacing, and the dominant peak is refined by quadratic interpolation of log power (Smith & Serra, 1987).
+  - Asymmetry is computed over the complete cycles only, on a ten-times finer cubic grid.
+- **Result.**
+  - The dominant frequency is exact (within 0.001 Hz) at 4.1, 5.5 and 7.7 Hz.
+  - Positive/negative asymmetry is 0.58 % for a sinusoid. For cos(x) + 0.3 cos(2x) it is 35.9 %, with a crest/trough asymmetry of 55.7 % (analytic 58 %).
+- **Definition notes.**
+  - `ModShape_DominantPowerFraction` is the power in one bin of a zero-padded spectrum (about 0.05 for a pure sinusoid) and is not used for classification. The band fraction `ModShape_DominantBandPowerFraction` is the interpretable measure.
+  - Spectral descriptors also respond to rate jitter: a sinusoid with smooth rate jitter is labelled `multicomponent_organized`.
+
+### C23. Complexity panel: missing values (`vibrato_complexity.py`)
+
+- **Problem.** Missing components were drawn at mid-scale (0.5) in both radar charts. A missing regularity index was shown as "0.0 / 100".
+- **Change.** Missing components are drawn at zero and labelled "n/a". The regularity bar reads "N/A".
+- **Note.** The module is display-only and computes no new measures.
+
 ## New diagnostic: F0 noise floor (`f0_noise_floor.py`)
 
 This is a port of the Web 0.9.9 diagnostic.
@@ -274,7 +333,7 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
 ## Regression checks
 
 - `tests/validation_suite.py`: the 8 checks from 2.0.2 still pass.
-- `tests/validation_audit_2_1.py`: 15 checks cover the following:
+- `tests/validation_audit_2_1.py`: 18 checks cover the following:
   - sine rate and CV after the edge guard;
   - extent, rate, CV, same-anchor jitter and duration asymmetry for the 25 % rise;
   - split-trough timing;
@@ -288,7 +347,10 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
   - the web Core FM for an asymmetric shape;
   - AM/FM lag and labels;
   - the PCA reference;
-  - Research Profile rate, drift and rate trend.
+  - Research Profile rate, drift and rate trend;
+  - dynamics statistics, RFC and phase slips (C18-C20);
+  - the 2.0.3 dynamics compatibility options (C21);
+  - modulation-shape frequency and asymmetry (C22).
 
 ## Options that restore earlier behaviour
 
@@ -299,6 +361,12 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
 | `edge_guard_periods` | 1.0 | 0 |
 | `praat_fixed_floor` | False | True |
 | `extract_pitch_with_yin(frame_length=...)` | automatic | 2048 |
+| `cycle_synchronous_smoothing` (dynamics) | True | False |
+| `stable_stats_exclude_edge_guard` (dynamics) | True | False |
+| `rfc_within_cycle` (dynamics) | True | False |
+| `phase_slip_relative_deviation` (dynamics) | 0.40 | 0.50 |
+| `interpolate_dominant_peak` (modulation shape) | True | False |
+| `asymmetry_complete_cycles_only` (modulation shape) | True | False |
 
 ## References
 

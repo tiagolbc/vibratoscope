@@ -119,6 +119,7 @@ from regularity import (
 )
 from vibrato_dynamics import (
     analyze_vibrato_dynamics,
+    DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS,
     dynamics_result_to_dict,
     dynamics_series_to_dataframe,
     plot_vibrato_dynamics_panel,
@@ -6554,6 +6555,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
 
         reg_result = None
         dyn_result = None
+        dyn_result_for_integrated = None
         integrated_result = None
         profile_result = None
 
@@ -6642,6 +6644,22 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                     options=dyn_options,
                 )
 
+                # 2.1.0: the integrated layer (which yields the published
+                # 2.0.3 Core FM index) is computed from a dynamics run with
+                # the 2.0.3 definitions, so Core FM stays unchanged while the
+                # Dynamics_* outputs use the corrected definitions.
+                dyn_result_for_integrated = dyn_result
+                if bool(self.analysis_options.get("corefm_2_0_3_compatibility", True)):
+                    legacy_options = dict(dyn_options)
+                    legacy_options.update(DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS)
+                    dyn_result_for_integrated = analyze_vibrato_dynamics(
+                        reg_t,
+                        reg_f0,
+                        audio_signal=selected_audio,
+                        sr=sr,
+                        options=legacy_options,
+                    )
+
                 dynamics_summary = dynamics_result_to_dict(dyn_result)
                 df_dynamics = pd.DataFrame([dynamics_summary])
                 df_dynamics.to_csv(paths["dynamics_csv"], index=False)
@@ -6679,10 +6697,10 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         # ------------------------------------------------------------
         # Integrated regularity
         # ------------------------------------------------------------
-        if dyn_result is not None:
+        if dyn_result_for_integrated is not None:
             try:
                 integrated_result = analyze_integrated_vibrato_regularity(
-                    dynamics_result=dyn_result,
+                    dynamics_result=dyn_result_for_integrated,
                     regularity_result=reg_result,
                     options={
                         "rolling_window_s": 0.50,
