@@ -55,6 +55,15 @@ SPLASH_TEXT = (
 )
 
 
+def _resource_path(relative_path: str) -> str:
+    """Path of a bundled resource, in development and in a PyInstaller build."""
+    import sys
+    base = getattr(sys, "_MEIPASS", None)
+    if base is None:
+        base = Path(__file__).resolve().parent
+    return str(Path(base) / relative_path)
+
+
 class SplashDialog(QDialog):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -142,7 +151,7 @@ class SplashDialog(QDialog):
         main_layout.addWidget(top_card)
 
         logo_label = QLabel()
-        logo_path = Path("logo.png")
+        logo_path = Path(_resource_path("logo.png"))
         if logo_path.exists():
             pixmap = QPixmap(str(logo_path))
             if not pixmap.isNull():
