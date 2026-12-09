@@ -7,6 +7,7 @@ import pandas as pd
 from scipy.signal import find_peaks
 
 from utils import refine_extremum_parabolic, interpolate_local_quadratic
+from cycle_model import shape_adaptive_extrema
 
 ########################################
 # INTERNAL HELPERS
@@ -49,6 +50,7 @@ class _ExtremaIndexArray(np.ndarray):
         obj.extrema_kinds = None if extrema_kinds is None else tuple(extrema_kinds)
         obj.extent_source = str(extent_source)
         obj.subsample_refined = refined_times is not None
+        obj.cycle_model_info = None
         return obj
 
     def __array_finalize__(self, obj):
@@ -60,6 +62,7 @@ class _ExtremaIndexArray(np.ndarray):
         self.extrema_kinds = getattr(obj, "extrema_kinds", None)
         self.extent_source = getattr(obj, "extent_source", "raw")
         self.subsample_refined = getattr(obj, "subsample_refined", False)
+        self.cycle_model_info = getattr(obj, "cycle_model_info", None)
 
 
 def _nan_safe_moving_average(values, window_size=3):
@@ -329,6 +332,7 @@ def detect_vibrato_cycles(
     extent_source="raw",
     rhe_window_size=5,
     min_cross_distance=None,
+    extremum_model="shape_adaptive",
 ):
     """Detect vibrato half-cycles and refine extrema to sub-sample timing.
 
@@ -336,6 +340,15 @@ def detect_vibrato_cycles(
     returned integer indices are retained for plotting, while a three-point
     parabolic interpolation estimates the actual extremum time between samples.
     Extent is measured from the requested source at those refined times.
+
+    extremum_model="shape_adaptive" (default since 2.1.0) applies the cycle
+    model of VibratoScope Web 0.9.9 (see cycle_model.py): extrema are
+    relocated on the raw contour with a quartic fit, raw times are used when
+    the complete cycles are asymmetric (median |amplitude or duration
+    asymmetry| > 5 % over >= 8 cycles), and half-cycles crossing an F0 gap
+    longer than 20 ms or with peak level <= trough level are rejected (their
+    extent is returned as NaN so that filter_vibrato_cycles drops them).
+    extremum_model="detection" reproduces the 2.0.x behaviour.
     """
     times = _as_float_array(times)
     cents_raw = _as_float_array(cents_raw)
@@ -415,6 +428,22 @@ def detect_vibrato_cycles(
         for idx, tr in zip(integer_indices, refined_times)
     ], dtype=float)
 
+    model_info = None
+    pair_valid = None
+    model = str(extremum_model).strip().lower()
+    if model not in ("shape_adaptive", "detection"):
+        raise ValueError("extremum_model must be 'shape_adaptive' or 'detection'")
+    if model == "shape_adaptive" and source != "filtered":
+        res = shape_adaptive_extrema(
+            t_valid, raw_valid, integer_indices, kinds, refined_times, refined_raw_values
+        )
+        refined_times = res["times"]
+        refined_raw_values = np.where(np.isfinite(res["values"]), res["values"], np.nan)
+        refined_measure_values = refined_raw_values.copy()
+        pair_valid = res["pair_valid"]
+        model_info = {k: v for k, v in res.items() if k not in ("times", "values", "pair_valid")}
+        model_info["n_rejected_half_cycles"] = int(np.sum(~pair_valid))
+
     all_idx = _ExtremaIndexArray(
         integer_indices,
         refined_times=refined_times,
@@ -423,6 +452,7 @@ def detect_vibrato_cycles(
         extrema_kinds=kinds,
         extent_source=source,
     )
+    all_idx.cycle_model_info = model_info
 
     peaks = np.asarray([idx for idx, kind in alternating_extrema if kind == "peak"], dtype=int)
     troughs = np.asarray([idx for idx, kind in alternating_extrema if kind == "trough"], dtype=int)
@@ -433,6 +463,9 @@ def detect_vibrato_cycles(
         extent_mode=extent_mode,
         rhe_window_size=rhe_window_size,
     )
+    cycle_extents = np.asarray(cycle_extents, dtype=float)
+    if pair_valid is not None and len(pair_valid) == len(cycle_extents):
+        cycle_extents[~pair_valid] = np.nan
 
     return (
         peaks, troughs,
@@ -480,6 +513,10 @@ def compute_cycle_parameters(
     else:
         extrema_times = times_valid[idx_array]
         extrema_raw = raw_values[idx_array]
+
+    kinds_arr = getattr(all_idx, "extrema_kinds", None)
+    if kinds_arr is not None and len(kinds_arr) != len(idx_array):
+        kinds_arr = None
 
     extent_mode = str(extent_mode).strip().lower()
     middle_line = compute_middle_pitch_line_from_extrema(
@@ -541,6 +578,10 @@ def compute_cycle_parameters(
             "extrema_time_1_s": t1,
             "extrema_time_2_s": t2,
             "subsample_refined": bool(use_refined),
+            "extrema_value_1_cents": v1,
+            "extrema_value_2_cents": v2,
+            "extrema_kind_1": kinds_arr[i] if kinds_arr is not None else None,
+            "extrema_kind_2": kinds_arr[i + 1] if kinds_arr is not None else None,
         })
 
     return cycle_params

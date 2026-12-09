@@ -1,0 +1,173 @@
+"""Regression checks for the VibratoScope 2.1.0 audit corrections.
+
+Author: Tiago Lima Bicalho Cruz
+
+Each check reproduces one error documented in the 2.1.0 audit with a
+synthetic F0 contour of known rate, extent and shape, and verifies the
+corrected behaviour. Run from the package root with:
+    python tests/validation_audit_2_1.py
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import core  # noqa: E402
+import filters  # noqa: E402
+import utils  # noqa: E402
+import vibrato_integrated_regularity as vir  # noqa: E402
+from cycle_model import (  # noqa: E402
+    full_cycle_measurements,
+    half_cycles_from_params,
+    summarize_full_cycles,
+)
+
+FS = 100.0
+
+
+def _contour(rate=5.5, ext=50.0, dur=3.0, shape="sine", rise=0.5, drift=0.0):
+    t = np.arange(0.0, dur, 1.0 / 200.0)
+    ph = 2.0 * np.pi * rate * t
+    if shape == "sine":
+        w = np.cos(ph)
+    elif shape == "rise":
+        # Piecewise-linear cycle: fall during (1 - rise), rise during rise.
+        u = (ph / (2.0 * np.pi)) % 1.0
+        w = np.where(u < 1 - rise, 1 - 2 * u / (1 - rise), -1 + 2 * (u - (1 - rise)) / rise)
+    elif shape == "amp":
+        w = np.cos(ph) + 0.3 * np.cos(2 * ph)
+    else:
+        raise ValueError(shape)
+    return t, ext * w + drift * t
+
+
+def _pipeline(t, cents, extent_mode="hoe", extremum_model="shape_adaptive"):
+    tu, cu = utils.resample_to_uniform_time(t, cents, new_sr=int(FS), method="linear")
+    cu = cu - np.nanmedian(cu)
+    filt = filters.preprocess_vibrato_contour(cu, fs=FS, lowcut=3.0, highcut=9.0, order=4,
+                                              median_kernel_size=0)
+    out = core.detect_vibrato_cycles(tu, cu, filt, prominence=5, distance=5, smoothing_window=3,
+                                     extent_mode=extent_mode, extent_source="raw",
+                                     rhe_window_size=5, extremum_model=extremum_model)
+    _, _, _, ext, tv, rv, idx = out
+    params = core.compute_cycle_parameters(tv, rv, ext, idx, extent_mode=extent_mode, rhe_window_size=5)
+    params = core.filter_vibrato_cycles(params, 10.0, 300.0, 2.0, 15.0)
+    params, _ = core.exclude_edge_half_cycles(params, tu, cu, guard_periods=1.0)
+    full = full_cycle_measurements(half_cycles_from_params(params), tu, cu)
+    return params, summarize_full_cycles(full), idx
+
+
+def _check(value, lo, hi, label):
+    if not (np.isfinite(value) and lo <= value <= hi):
+        raise AssertionError(f"{label}: got {value}, expected within [{lo}, {hi}]")
+
+
+def test_sine_full_cycle_and_edges():
+    """E4/E5: periodic sine, rate and low rate variability after edge guard."""
+    params, fc, _ = _pipeline(*_contour())
+    _check(fc["FullCycle_Rate_Hz"], 5.47, 5.53, "sine full-cycle rate")
+    _check(fc["FullCycle_HalfExtent_cents"], 49.0, 51.0, "sine half-extent")
+    _check(fc["FullCycle_Rate_CV_percent"], 0.0, 1.0, "sine full-cycle CV of rate")
+
+
+def test_asymmetric_rise_extent_and_rate():
+    """E3/E4: 25 % rise fraction. Legacy HoE was about 34 cents (true 50)."""
+    params, fc, idx = _pipeline(*_contour(shape="rise", rise=0.25))
+    assert idx.cycle_model_info["preserve_shape"], "asymmetric contour not recognized"
+    _check(fc["FullCycle_HalfExtent_cents"], 45.0, 51.0, "asymmetric half-extent")
+    _check(fc["FullCycle_Rate_Hz"], 5.47, 5.53, "asymmetric full-cycle rate")
+    _check(fc["FullCycle_Rate_CV_percent"], 0.0, 1.5, "asymmetric full-cycle CV of rate")
+    _check(fc["FullCycle_Period_Jitter_SameAnchor_percent"], 0.0, 1.5, "asymmetric same-anchor jitter")
+    _check(fc["Shape_Duration_Asymmetry_percent"], -52.0, -38.0, "duration asymmetry")
+
+
+def test_split_trough_timing():
+    """Flat double trough (cos x + 0.3 cos 2x) must not create period jitter."""
+    params, fc, _ = _pipeline(*_contour(shape="amp"))
+    _check(fc["FullCycle_Rate_Hz"], 5.47, 5.53, "amplitude-asymmetric rate")
+    _check(fc["FullCycle_Period_Jitter_SameAnchor_percent"], 0.0, 1.0, "amplitude-asymmetric jitter")
+    _check(fc["Shape_Amplitude_Asymmetry_percent"], 20.0, 35.0, "amplitude asymmetry")
+
+
+def test_rhe_with_drift():
+    """E6: rHE must equal the half-extent under linear drift (legacy bias -18 %)."""
+    for drift in (0.0, 100.0, 300.0):
+        params, _, _ = _pipeline(*_contour(drift=drift), extent_mode="rhe")
+        he = float(np.mean([p["half_extent_cents"] for p in params]))
+        _check(he, 48.5, 51.5, f"rHE with drift {drift} c/s")
+
+
+def test_gap_rule():
+    """Half-cycles crossing an unsupported F0 gap longer than 20 ms are rejected."""
+    tu = np.arange(0.0, 3.0, 1.0 / FS)
+    cu = 50.0 * np.cos(2.0 * np.pi * 5.5 * tu)
+    raw = cu.copy()
+    gap = (tu >= 1.475) & (tu < 1.525)
+    raw[gap] = np.nan
+    filt = filters.preprocess_vibrato_contour(cu, fs=FS, lowcut=3.0, highcut=9.0, order=4,
+                                              median_kernel_size=0)
+    out = core.detect_vibrato_cycles(tu, raw, filt, extremum_model="shape_adaptive")
+    idx = out[-1]
+    ext = out[3]
+    times = idx.refined_times
+    crossing = [i for i in range(len(times) - 1) if times[i] < 1.475 and times[i + 1] > 1.525]
+    assert crossing, "test setup: no half-cycle spans the gap"
+    assert all(not np.isfinite(ext[i]) for i in crossing), "half-cycle across a 50 ms gap was kept"
+
+
+def test_sample_entropy_template_count():
+    """E10: Richman and Moorman use N - m templates for both lengths."""
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal(30)
+    m, r = 2, 0.2 * np.std(x)
+
+    def count(k):
+        templ = np.array([x[i:i + k] for i in range(len(x) - m)])
+        c = 0
+        for i in range(len(templ)):
+            for j in range(i + 1, len(templ)):
+                if np.max(np.abs(templ[i] - templ[j])) <= r:
+                    c += 1
+        return c
+
+    ref = -np.log(count(m + 1) / count(m))
+    got = utils.sample_entropy(x, m=m, r=r)
+    _check(got, ref - 1e-9, ref + 1e-9, "SampEn template count")
+
+
+def test_corefm_phase_scale_203():
+    """E12: phase continuity is a 0-100 value; 0.5 must stay 0.5 (2.0.3 correction)."""
+    t = np.linspace(0, 2, 401)
+    base = dict(times_uniform=t, dynamic_rate_hz=np.full(t.size, 6.0),
+                dynamic_extent_cents=np.full(t.size, 50.0),
+                vibrato_component_cents=50 * np.sin(2 * np.pi * 6 * t),
+                stability_index=80.0, fragmentation_index=0.0, phase_continuity_index=0.5)
+    res = vir.integrated_regularity_result_to_dict(
+        vir.analyze_integrated_vibrato_regularity(SimpleNamespace(**base)))
+    _check(res["Integrated_Component_PhaseSlipContinuity"], 0.5 - 1e-9, 0.5 + 1e-9, "phase component")
+
+
+def main():
+    tests = [
+        test_sine_full_cycle_and_edges,
+        test_asymmetric_rise_extent_and_rate,
+        test_split_trough_timing,
+        test_rhe_with_drift,
+        test_gap_rule,
+        test_sample_entropy_template_count,
+        test_corefm_phase_scale_203,
+    ]
+    for test in tests:
+        test()
+        print(f"PASS: {test.__name__}")
+    print(f"All {len(tests)} audit regression checks passed.")
+
+
+if __name__ == "__main__":
+    main()
