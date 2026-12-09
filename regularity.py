@@ -1232,6 +1232,13 @@ def fit_batch_regularity_pca(
     # PCA via SVD
     U, S, VT = np.linalg.svd(Z, full_matrices=False)
     loadings = VT.T
+    # 2.1.0: deterministic sign. SVD returns each component with an
+    # arbitrary sign, so PC scores could flip between batches or library
+    # versions. The loading with the largest absolute value is made
+    # positive (the convention of scikit-learn's svd_flip on components).
+    signs = np.sign(loadings[np.argmax(np.abs(loadings), axis=0), np.arange(loadings.shape[1])])
+    signs[signs == 0] = 1.0
+    loadings = loadings * signs
     scores = Z @ loadings
     explained_variance = (S ** 2) / (Z.shape[0] - 1)
     explained_variance_ratio = explained_variance / np.sum(explained_variance)

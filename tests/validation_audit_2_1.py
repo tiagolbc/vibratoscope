@@ -221,6 +221,57 @@ def test_web_corefm_asymmetric():
     _check(res["CoreFM_Web099"], 95.0, 100.0, "web Core FM, 25 % rise")
 
 
+def _amfm_tone(kind, lag_s=0.0, sr=22050, dur=3.0, rate=5.5, ext=50.0, f0b=220.0):
+    t = np.arange(int(dur * sr)) / sr
+    f = f0b * 2 ** (ext * np.sin(2 * np.pi * rate * t) / 1200)
+    ph = 2 * np.pi * np.cumsum(f) / sr
+    y = sum(np.sin(h * ph) / h ** 0.5 for h in range(1, 13))
+    if kind == "source":
+        y = y * (1 + 0.2 * np.sin(2 * np.pi * rate * (t - lag_s)))
+    tf = np.arange(0, dur, 0.005)
+    fm = ext * np.sin(2 * np.pi * rate * tf)
+    return y / np.max(np.abs(y)), sr, tf, f0b * 2 ** (fm / 1200), fm
+
+
+def test_amfm_source_lag_and_label():
+    """Common (source) AM delayed by 40 ms: lag +0.040 s in both modules, residual label."""
+    import vibrato_source_filter_amfm as sfm
+    import vibrato_dynamics as dyn
+    y, sr, tf, f0, fm = _amfm_tone("source", lag_s=0.04)
+    r = sfm.analyze_source_filter_amfm(y, sr, tf, f0, fm)
+    _check(r.observed_fm_am_lag_s, 0.035, 0.045, "source-filter AM lag")
+    assert r.interpretation_label == "mostly_residual_or_unexplained_am", r.interpretation_label
+    d = dyn.analyze_vibrato_dynamics(tf, f0, audio_signal=y, sr=sr,
+                                     options=dict(compute_amplitude_coupling=True))
+    _check(d.amplitude_coupling_lag_s, 0.035, 0.045, "dynamics AM lag")
+    _check(d.amfm_phase_lag_degrees, 70.0, 89.0, "dynamics AM/FM phase lag")
+
+
+def test_amfm_no_am():
+    """FM without AM on a flat spectrum must not be reported as AM."""
+    import vibrato_source_filter_amfm as sfm
+    y, sr, tf, f0, fm = _amfm_tone("none")
+    r = sfm.analyze_source_filter_amfm(y, sr, tf, f0, fm)
+    assert r.interpretation_label == "low_am_or_undetermined", r.interpretation_label
+
+
+def test_regularity_pca_matches_reference():
+    """Batch PCA equals an independent SVD of the z-scored features (up to sign)."""
+    import pandas as pd
+    import regularity
+    rng = np.random.default_rng(5)
+    cols = ["Regularity_MeanRate_Hz", "Regularity_MeanExtent_cents", "Regularity_Jitter_Local_%",
+            "Regularity_Shimmer_Local_%", "Regularity_SampEn", "Regularity_DET", "Regularity_L"]
+    X = rng.standard_normal((25, 7)) @ rng.standard_normal((7, 7))
+    res = regularity.fit_batch_regularity_pca(pd.DataFrame(X, columns=cols))
+    Z = (X - X.mean(0)) / X.std(0)
+    ev = np.linalg.eigvalsh(np.cov(Z, rowvar=False))[::-1]
+    _check(float(np.max(np.abs(res["explained_variance"] - ev))), 0.0, 1e-9, "PCA eigenvalues")
+    L = res["loadings"]
+    idx = np.argmax(np.abs(L), axis=0)
+    assert np.all(L[idx, np.arange(L.shape[1])] > 0), "PCA sign convention"
+
+
 def main():
     tests = [
         test_sine_full_cycle_and_edges,
@@ -234,6 +285,9 @@ def main():
         test_noise_floor_estimator,
         test_shape_codebook,
         test_web_corefm_asymmetric,
+        test_amfm_source_lag_and_label,
+        test_amfm_no_am,
+        test_regularity_pca_matches_reference,
     ]
     for test in tests:
         test()
