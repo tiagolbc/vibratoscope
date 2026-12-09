@@ -335,6 +335,10 @@ The published Core FM index is computed by the integrated-regularity layer from 
 - **Change.** Missing components are drawn at zero and labelled "n/a". The regularity bar reads "N/A".
 - **Note.** The module is display-only and computes no new measures.
 
+## Open suggestion (not adopted)
+
+- **Dynamic-extent gain compensation near the band edge** (`vibrato_dynamics._dynamic_extent_preprocessing_gain`). Near the 2 Hz edge of the band-pass, the dynamic extent is divided by the filter gain. The only lower limit on that gain is `dynamic_extent_gain_floor` = 0.15, so extent can be amplified up to 6.7 times. In the Core FM real-note corpus (906 notes), three notes have a median dynamic extent above 200 cents, and one is above 1,300 cents. A higher floor, for example 0.25, would limit this. This is not a confirmed error in Core FM, and the default is unchanged pending validation on real notes.
+
 ## New diagnostic: F0 noise floor (`f0_noise_floor.py`)
 
 This is a port of the Web 0.9.9 diagnostic.
