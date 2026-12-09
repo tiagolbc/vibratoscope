@@ -63,6 +63,7 @@ except Exception:  # pragma: no cover - scipy is expected in Vibrato Scope
 
 INTEGRATED_REGULARITY_DEFAULTS: Dict[str, float | str | bool] = {
     # Rolling analysis over continuous dynamic rate/extent tracks
+    "phase_continuity_input_scale": "percent",
     "rolling_window_s": 0.50,
     "rolling_step_s": 0.10,
     "rolling_min_valid_fraction": 0.50,
@@ -524,7 +525,7 @@ def _phase_metrics_from_signal(
         slips = np.abs(inst_rate[rate_valid] - ref_rate[rate_valid]) > tolerance
         slip_count = int(np.sum(slips))
         slip_fraction = float(np.sum(slips) / max(1, np.sum(rate_valid)))
-        continuity = float(np.clip(1.0 - slip_fraction / max(phase_slip_fraction_cap, 1e-12), 0.0, 1.0))
+        continuity = 100.0 * float(np.clip(1.0 - slip_fraction / max(phase_slip_fraction_cap, 1e-12), 0.0, 1.0))
 
     slip_rate = float(slip_count / duration) if np.isfinite(duration) and duration > 0 else np.nan
 
@@ -1099,6 +1100,11 @@ def analyze_integrated_vibrato_regularity(
     initial_phase_degrees = _get_float(dynamics_result, "initial_phase_degrees")
     initial_polarity = _get_str(dynamics_result, "initial_polarity", "not_available")
     phase_continuity_index = _get_float(dynamics_result, "phase_continuity_index")
+    phase_input_scale = str(opts.get("phase_continuity_input_scale", "percent"))
+    if phase_input_scale not in ("percent", "fraction"):
+        raise ValueError("phase_continuity_input_scale must be percent or fraction")
+    if np.isfinite(phase_continuity_index) and phase_input_scale == "fraction":
+        phase_continuity_index *= 100.0
     phase_slip_count_float = _get_float(dynamics_result, "phase_slip_count", 0.0)
     phase_slip_count = int(phase_slip_count_float) if np.isfinite(phase_slip_count_float) else 0
     phase_slip_rate_per_s = _get_float(dynamics_result, "phase_slip_rate_per_s")
@@ -1230,25 +1236,10 @@ def analyze_integrated_vibrato_regularity(
 
     nonlinear_component = nonlinear_index if np.isfinite(nonlinear_index) else np.nan
 
-    # Phase-slip continuity component.
-    #
-    # IMPORTANT CORRECTION:
-    # In vibrato_dynamics.py, phase_continuity_index / phase_slip_continuity_index
-    # is already exported on a 0-100 scale. The previous implementation passed
-    # this value through _score_direct_01(), which expects a 0-1 value and clips
-    # anything above 1.0 to 100. This saturated the Core FM phase-slip component.
-    #
-    # Correct behavior:
-    # - if the available phase index is already 0-100, clip it directly to 0-100;
-    # - if an older/fallback source provides 0-1, convert it to 0-100;
-    # - if no phase index is available, recompute the component from
-    #   phase_slip_fraction using phase_slip_fraction_cap.
+    # Native phase continuity uses 0-100, including values below one point.
+    # Legacy 0-1 inputs require the explicit phase_continuity_input_scale option.
     if np.isfinite(phase_continuity_index):
-        phase_value = float(phase_continuity_index)
-        if abs(phase_value) <= 1.0:
-            phase_component = _score_direct_01(phase_value)
-        else:
-            phase_component = float(np.clip(phase_value, 0.0, 100.0))
+        phase_component = float(np.clip(phase_continuity_index, 0.0, 100.0))
     elif np.isfinite(phase_slip_fraction):
         phase_component = _score_inverse(
             phase_slip_fraction,
