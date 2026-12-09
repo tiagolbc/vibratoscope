@@ -65,4 +65,10 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--selftest":
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        import matplotlib
+        matplotlib.use("Agg")
+        from selftest import run_selftest
+        raise SystemExit(run_selftest(sys.argv[2] if len(sys.argv) > 2 else "selftest.json"))
     raise SystemExit(main())

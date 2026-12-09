@@ -10,3 +10,6 @@ dist/
 .pytest_cache/
 .idea/
 .vscode/
+
+# packaging specs are tracked
+!packaging/*.spec
