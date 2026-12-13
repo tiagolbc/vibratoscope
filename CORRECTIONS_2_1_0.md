@@ -341,6 +341,26 @@ The published Core FM index is computed by the integrated-regularity layer from 
 - **Change.** Boolean values are shown as "yes" or "no" when the dialog opens.
 - **Result.** With the three modules enabled, reopening and confirming the dialog keeps them enabled; with them disabled, they stay disabled. No analysis code changed.
 
+### C25. Octave guard for pYIN and REAPER (`pitch.py`, `gui_pyside6_fixed.py`)
+
+- **Problem.**
+  - With the default search range of 50 to 1,500 Hz, pYIN followed the second or third harmonic of two baritone notes of the singing set (medians of 432 Hz and 1,036 Hz, where Praat gave 215 Hz and 353 Hz). REAPER followed subharmonics of the synthetic /i/ at C4 (median of 65 Hz for a 262 Hz voice) and jumped by an octave in 3 to 25 % of the frames of six sung notes.
+  - The adaptive pYIN floor of C10 is 0.75 x the median of the preliminary pass. When that pass was on a harmonic, the floor was placed above the true F0 (313 Hz and 750 Hz for the two notes), so the second pass could not return to the fundamental.
+  - The jumps of the contour were measured as vibrato. Rate errors reached +2.4 Hz and half-extent errors +169 cents, and the summary status was "ok".
+- **Change.**
+  - `pitch.estimate_f0_anchor` returns a coarse reference contour: the Praat autocorrelation pitch of the same samples, with the same floor and ceiling. Frames more than 400 cents from its running median of 0.25 s are removed. This contour is used for the octave only, never for a measurement.
+  - After the first pass of pYIN or REAPER, the fraction of voiced frames more than 400 cents from the reference is computed. If it is 2 % or less, the first pass is returned unchanged.
+  - Otherwise the tracker is run again in a range around the reference (`pitch._octave_guard_range`). With `low` and `high` the extremes of the reference, the floor is the geometric mean of `low` and `0.75 x high`, and the ceiling is the geometric mean of `high` and `1.5 x low`. For a sustained note this is about 250 cents below and 350 cents above the contour, which excludes the ratios 1/2, 2/3, 3/4, 3/2 and 2. The second pass is kept when it has at least half as many voiced frames as the first and fewer frames away from the reference.
+  - The summary reports `F0_OctaveGuard_Status` (`agrees`, `corrected`, `unresolved`, `no_reference`, `disabled`, or `not_applicable` for the other trackers), the reference median, the fraction of frames away from the reference before and after, and the search range used.
+  - `f0_octave_guard=False` in the analysis options, or `octave_guard=False` in the two functions, returns the first pass as before.
+- **Result.** MADDE set (27 files) and singing set (16 notes), 22.05 kHz, range 50 to 1,500 Hz:
+  - pYIN: 41 contours agree with the reference and are bit-identical to the first pass. The two baritone notes are corrected (medians of 215 Hz and 353 Hz; frames away from the reference 100 % before, 0 % after).
+  - REAPER: 34 contours agree and are bit-identical. Eight are corrected (two synthetic /i/ at C4 and six sung notes; frames away from the reference 3 to 93 % before, 0 % after). One, the synthetic /i/ at C4 with 5 Hz vibrato, is `unresolved`: in the narrower range REAPER marks 82 % of the frames unvoiced, so the first pass is returned and flagged.
+- **Limits.**
+  - The guard depends on the Praat contour. If Praat and the tracker follow the same harmonic, no error is detected. In a synthetic voice at 349 Hz with the fundamental 26 dB below the third harmonic, Praat and pYIN both followed the third harmonic for a 100-cent vibrato. With the fundamental 20 dB below, Praat followed the fundamental in all cases tested (30 and 100 cents, 1 to 4 s).
+  - The guard removes octave errors only. In the two corrected synthetic /i/ at C4, about 6 % of the REAPER frames still deviate by up to 190 cents from the Praat contour in isolated frames, inside the narrower range. Half-extent from REAPER remains unreliable for these signals.
+  - REAPER returns F0 in steps of one sample period of its internal rate. At C5 the steps are about 41 cents (512.8, 525.0 and 537.8 Hz), with the audio at 22.05 kHz or at 44.1 kHz. This is unchanged.
+
 ## Open suggestion (not adopted)
 
 - **Dynamic-extent gain compensation near the band edge** (`vibrato_dynamics._dynamic_extent_preprocessing_gain`). Near the 2 Hz edge of the band-pass, the dynamic extent is divided by the filter gain. The only lower limit on that gain is `dynamic_extent_gain_floor` = 0.15, so extent can be amplified up to 6.7 times. In the Core FM real-note corpus (906 notes), three notes have a median dynamic extent above 200 cents, and one is above 1,300 cents. A higher floor, for example 0.25, would limit this. This is not a confirmed error in Core FM, and the default is unchanged pending validation on real notes.
@@ -357,7 +377,7 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
 ## Regression checks
 
 - `tests/validation_suite.py`: the 8 checks from 2.0.2 still pass.
-- `tests/validation_audit_2_1.py`: 20 checks cover the following:
+- `tests/validation_audit_2_1.py`: 22 checks cover the following:
   - sine rate and CV after the edge guard;
   - extent, rate, CV, same-anchor jitter and duration asymmetry for the 25 % rise;
   - split-trough timing;
@@ -375,7 +395,8 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
   - dynamics statistics, RFC and phase slips (C18-C20);
   - the 2.0.3 dynamics compatibility options and the period-synchronous Core FM (C21);
   - modulation-shape frequency and asymmetry (C22);
-  - yes/no options kept when the Analysis Options dialog is reopened (C24).
+  - yes/no options kept when the Analysis Options dialog is reopened (C24);
+  - the octave-guard rule and range, and pYIN on a voice with a dominant third harmonic (C25).
 
 ## Options that restore earlier behaviour
 
@@ -386,6 +407,7 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
 | `edge_guard_periods` | 1.0 | 0 |
 | `praat_fixed_floor` | False | True |
 | `extract_pitch_with_yin(frame_length=...)` | automatic | 2048 |
+| `f0_octave_guard` (pYIN, REAPER) | True | False |
 | `cycle_synchronous_smoothing` (dynamics) | True | False |
 | `stable_stats_exclude_edge_guard` (dynamics) | True | False |
 | `rfc_within_cycle` (dynamics) | True | False |

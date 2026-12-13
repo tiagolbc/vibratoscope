@@ -212,6 +212,189 @@ def extract_pitch_with_praat_adaptive(
     return (times_first, freqs_first, info) if return_info else (times_first, freqs_first)
 
 
+########################################
+# OCTAVE GUARD (VibratoScope 2.1.0, C25)
+########################################
+
+OCTAVE_GUARD_MAX_DEVIATION_CENTS = 400.0
+OCTAVE_GUARD_MAX_OFF_FRACTION = 0.02
+OCTAVE_GUARD_FLOOR_FACTOR = 0.75
+OCTAVE_GUARD_CEILING_FACTOR = 1.5
+OCTAVE_GUARD_MIN_ANCHOR_FRAMES = 10
+
+LAST_OCTAVE_GUARD_INFO = {}
+
+
+def _empty_octave_guard_info(fmin, fmax):
+    return {
+        "enabled": False,
+        "applied": False,
+        "status": "not_checked",
+        "anchor_available": False,
+        "anchor_median_f0_hz": np.nan,
+        "off_fraction_first_pass": np.nan,
+        "off_fraction_final": np.nan,
+        "search_floor_hz": float(fmin),
+        "search_ceiling_hz": float(fmax),
+    }
+
+
+def estimate_f0_anchor(audio_data, sr, fmin=50.0, fmax=1500.0, time_step=0.010, median_window_s=0.25):
+    """Coarse F0 contour used only to detect octave errors of a tracker.
+
+    The contour is the Praat autocorrelation pitch (Boersma, 1993) of the
+    same samples, with the supplied floor and ceiling and Praat's path
+    finder. Frames more than 400 cents from the running median of 0.25 s
+    are removed, so that isolated octave jumps of the reference do not
+    count. With a low floor the Praat window is long and smooths the
+    vibrato, so this contour is not used for any measurement. It is used
+    for the octave only.
+
+    Returns
+    -------
+    times : np.ndarray
+        Frame centres in seconds.
+    f0 : np.ndarray
+        Coarse F0 in Hz, NaN in unvoiced or removed frames.
+    """
+    y = _as_float_array(audio_data)
+    y = np.where(np.isfinite(y), y, 0.0)
+    empty = np.asarray([], dtype=float)
+    if y.size < 16 or not (0.0 < float(fmin) < float(fmax)):
+        return empty, empty
+    ceiling = float(min(float(fmax), 0.49 * float(sr)))
+    snd = parselmouth.Sound(y, sampling_frequency=float(sr))
+    pitch_obj = snd.to_pitch_ac(time_step=float(time_step), pitch_floor=float(fmin), pitch_ceiling=ceiling)
+    times = _as_float_array(pitch_obj.xs())
+    f0 = _sanitize_pitch_track(pitch_obj.selected_array["frequency"], fmin=fmin, fmax=fmax)
+
+    half = int(max(1, round(0.5 * float(median_window_s) / float(time_step))))
+    if f0.size > 2 * half and np.any(np.isfinite(f0)):
+        padded = np.pad(f0, half, mode="constant", constant_values=np.nan)
+        stacked = np.lib.stride_tricks.sliding_window_view(padded, 2 * half + 1)
+        import warnings as _warnings
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore", category=RuntimeWarning)
+            running_median = np.nanmedian(stacked, axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            deviation = 1200.0 * np.abs(np.log2(f0 / running_median))
+        f0 = np.where(deviation <= OCTAVE_GUARD_MAX_DEVIATION_CENTS, f0, np.nan)
+    return times, f0
+
+
+def _octave_guard_range(anchor_f0, fmin, fmax):
+    """Search range that contains the reference contour and no octave error.
+
+    A tracker that locks to a harmonic or a subharmonic returns a simple
+    ratio of F0. The nearest ones are 3/4 and 2/3 below and 3/2 and 2
+    above. With ``low`` and ``high`` the extremes of the reference contour,
+    the floor is the geometric mean of ``low`` and ``0.75 * high`` and the
+    ceiling is the geometric mean of ``high`` and ``1.5 * low``. For a
+    sustained note this is about 250 cents below and 350 cents above the
+    contour. If the contour spans more than a fourth (floor) or a fifth
+    (ceiling), no such gap exists and ``0.75 * low`` or ``1.5 * high`` is
+    used. The range never exceeds the supplied one.
+    """
+    good = np.isfinite(anchor_f0) & (anchor_f0 > 0)
+    low = float(np.min(anchor_f0[good]))
+    high = float(np.max(anchor_f0[good]))
+    if OCTAVE_GUARD_FLOOR_FACTOR * high < low:
+        floor = float(np.sqrt(low * OCTAVE_GUARD_FLOOR_FACTOR * high))
+    else:
+        floor = OCTAVE_GUARD_FLOOR_FACTOR * low
+    if high < OCTAVE_GUARD_CEILING_FACTOR * low:
+        ceiling = float(np.sqrt(high * OCTAVE_GUARD_CEILING_FACTOR * low))
+    else:
+        ceiling = OCTAVE_GUARD_CEILING_FACTOR * high
+    return max(float(fmin), floor), min(float(fmax), ceiling)
+
+
+def _octave_off_fraction(times, f0, anchor_times, anchor_f0, max_deviation_cents=OCTAVE_GUARD_MAX_DEVIATION_CENTS):
+    """Fraction of voiced tracker frames further than the limit from the anchor."""
+    times = _as_float_array(times)
+    f0 = _as_float_array(f0)
+    good_anchor = np.isfinite(anchor_f0) & (anchor_f0 > 0)
+    valid = np.isfinite(f0) & (f0 > 0)
+    if np.sum(good_anchor) < OCTAVE_GUARD_MIN_ANCHOR_FRAMES or not np.any(valid):
+        return np.nan
+    reference = np.interp(times[valid], anchor_times[good_anchor], np.log2(anchor_f0[good_anchor]))
+    deviation = 1200.0 * np.abs(np.log2(f0[valid]) - reference)
+    return float(np.mean(deviation > float(max_deviation_cents)))
+
+
+def _run_with_octave_guard(extract, audio_data, sr, fmin, fmax, enabled=True):
+    """Run ``extract(fmin, fmax)`` and repeat it in a narrower range if needed.
+
+    ``extract`` returns ``(times, f0, details)``. The first pass uses the
+    range supplied by the user. If more than 2 % of its voiced frames lie
+    more than 400 cents from the coarse Praat contour of
+    :func:`estimate_f0_anchor`, the tracker is run again in the range of
+    :func:`_octave_guard_range`. The second pass is kept when it has
+    at least half as many voiced frames as the first and fewer frames away
+    from the reference. Contours that agree with the reference are returned
+    unchanged from the first pass.
+
+    ``info["status"]`` is ``disabled``, ``no_reference`` (too few voiced
+    reference frames), ``agrees`` (first pass kept), ``corrected`` (second
+    pass kept and within the 2 % limit) or ``unresolved`` (the returned
+    contour still has more than 2 % of its frames away from the reference).
+    """
+    fmin = float(fmin)
+    fmax = float(fmax)
+    info = _empty_octave_guard_info(fmin, fmax)
+    info["enabled"] = bool(enabled)
+    first = extract(fmin, fmax)
+    if not enabled:
+        info["status"] = "disabled"
+        return first, info
+
+    info["status"] = "no_reference"
+    try:
+        anchor_times, anchor_f0 = estimate_f0_anchor(audio_data, sr, fmin=fmin, fmax=fmax)
+    except Exception:
+        return first, info
+    good = np.isfinite(anchor_f0) & (anchor_f0 > 0)
+    if int(np.sum(good)) < OCTAVE_GUARD_MIN_ANCHOR_FRAMES:
+        return first, info
+
+    off_first = _octave_off_fraction(first[0], first[1], anchor_times, anchor_f0)
+    if not np.isfinite(off_first):
+        return first, info
+    info["anchor_available"] = True
+    info["anchor_median_f0_hz"] = float(np.median(anchor_f0[good]))
+    info["off_fraction_first_pass"] = off_first
+    info["off_fraction_final"] = off_first
+    if off_first <= OCTAVE_GUARD_MAX_OFF_FRACTION:
+        info["status"] = "agrees"
+        return first, info
+
+    info["status"] = "unresolved"
+    floor, ceiling = _octave_guard_range(anchor_f0, fmin, fmax)
+    if not (floor < ceiling) or (floor <= fmin * 1.01 and ceiling >= fmax * 0.99):
+        return first, info
+
+    try:
+        second = extract(floor, ceiling)
+    except Exception:
+        return first, info
+    valid_first = int(np.sum(np.isfinite(first[1]) & (first[1] > 0)))
+    valid_second = int(np.sum(np.isfinite(second[1]) & (second[1] > 0)))
+    off_second = _octave_off_fraction(second[0], second[1], anchor_times, anchor_f0)
+    if (
+        valid_second >= max(3, int(np.ceil(0.5 * valid_first)))
+        and np.isfinite(off_second)
+        and off_second < off_first
+    ):
+        info["applied"] = True
+        info["off_fraction_final"] = off_second
+        info["search_floor_hz"] = float(floor)
+        info["search_ceiling_hz"] = float(ceiling)
+        if off_second <= OCTAVE_GUARD_MAX_OFF_FRACTION:
+            info["status"] = "corrected"
+        return second, info
+    return first, info
+
+
 LAST_PYIN_INFO = {}
 
 
@@ -261,6 +444,7 @@ def extract_pitch_with_yin(
     time_step=0.005,
     frame_length=None,
     adaptive=True,
+    octave_guard=True,
 ):
     """
     Extract pitch using librosa.pyin.
@@ -287,6 +471,13 @@ def extract_pitch_with_yin(
         With ``frame_length=None``, run a preliminary pass and raise the
         search floor to 0.75 x the preliminary median F0 before choosing the
         frame, as for the adaptive Praat floor.
+    octave_guard : bool
+        Compare the contour with the coarse Praat contour of
+        :func:`estimate_f0_anchor` and, if more than 2 % of the voiced
+        frames are more than 400 cents away, repeat the extraction in a
+        range bounded by that contour (see :func:`_run_with_octave_guard`).
+        ``False`` reproduces the contour of the first pass. The outcome is
+        stored in ``LAST_OCTAVE_GUARD_INFO``.
 
     Notes
     -----
@@ -307,41 +498,56 @@ def extract_pitch_with_yin(
     """
     audio_data = _as_float_array(audio_data)
     hop_length = max(1, int(round(time_step * sr)))
-    fmin_used = float(fmin)
-    preliminary_median = np.nan
+    requested_frame_length = frame_length
 
-    if frame_length is None:
-        if adaptive:
-            f0_pre, _, _ = librosa.pyin(
-                audio_data, sr=sr, fmin=float(fmin), fmax=float(fmax),
-                frame_length=_pyin_frame_length(sr, fmin, minimum=2048),
-                hop_length=hop_length,
-            )
-            f0_pre = _sanitize_pitch_track(f0_pre, fmin=fmin, fmax=fmax)
-            if np.any(np.isfinite(f0_pre)):
-                preliminary_median = float(np.nanmedian(f0_pre))
-                fmin_used = float(min(max(float(fmin), 0.75 * preliminary_median), float(fmax) / 2.0))
-        frame_length = _pyin_frame_length(sr, fmin_used)
+    def _extract(search_fmin, search_fmax):
+        fmin_used = float(search_fmin)
+        preliminary_median = np.nan
+        frame = requested_frame_length
+        if frame is None:
+            if adaptive:
+                f0_pre, _, _ = librosa.pyin(
+                    audio_data, sr=sr, fmin=float(search_fmin), fmax=float(search_fmax),
+                    frame_length=_pyin_frame_length(sr, search_fmin, minimum=2048),
+                    hop_length=hop_length,
+                )
+                f0_pre = _sanitize_pitch_track(f0_pre, fmin=search_fmin, fmax=search_fmax)
+                if np.any(np.isfinite(f0_pre)):
+                    preliminary_median = float(np.nanmedian(f0_pre))
+                    fmin_used = float(min(
+                        max(float(search_fmin), 0.75 * preliminary_median),
+                        float(search_fmax) / 2.0,
+                    ))
+                    fmin_used = max(fmin_used, float(search_fmin))
+            frame = _pyin_frame_length(sr, fmin_used)
 
-    f0, _, _ = librosa.pyin(
-        audio_data,
-        sr=sr,
-        fmin=fmin_used,
-        fmax=float(fmax),
-        frame_length=int(frame_length),
-        hop_length=hop_length
+        f0_pass, _, _ = librosa.pyin(
+            audio_data,
+            sr=sr,
+            fmin=fmin_used,
+            fmax=float(search_fmax),
+            frame_length=int(frame),
+            hop_length=hop_length
+        )
+        f0_pass = _sanitize_pitch_track(f0_pass, fmin=fmin, fmax=fmax)
+        times_pass = librosa.times_like(f0_pass, sr=sr, hop_length=hop_length)
+        details = {
+            "frame_length_samples": int(frame),
+            "frame_length_s": float(frame) / float(sr),
+            "fmin_used_hz": fmin_used,
+            "fmax_used_hz": float(search_fmax),
+            "preliminary_median_f0_hz": preliminary_median,
+        }
+        return _as_float_array(times_pass), f0_pass, details
+
+    (times, f0, details), guard_info = _run_with_octave_guard(
+        _extract, audio_data, sr, fmin, fmax, enabled=bool(octave_guard)
     )
 
-    f0 = _sanitize_pitch_track(f0, fmin=fmin, fmax=fmax)
-    times = librosa.times_like(f0, sr=sr, hop_length=hop_length)
-
     LAST_PYIN_INFO.clear()
-    LAST_PYIN_INFO.update({
-        "frame_length_samples": int(frame_length),
-        "frame_length_s": float(frame_length) / float(sr),
-        "fmin_used_hz": fmin_used,
-        "preliminary_median_f0_hz": preliminary_median,
-    })
+    LAST_PYIN_INFO.update(details)
+    LAST_OCTAVE_GUARD_INFO.clear()
+    LAST_OCTAVE_GUARD_INFO.update(guard_info, tracker="yin")
 
     _save_pitch_txt(file_path, "_pitch_yin.txt", times, f0)
     return _as_float_array(times), f0
@@ -469,12 +675,19 @@ def extract_pitch_with_hps(
     return times, f0
 
 
-def extract_pitch_with_reaper(audio_data, sr, fmin=50.0, fmax=1500.0, file_path=None):
+def extract_pitch_with_reaper(audio_data, sr, fmin=50.0, fmax=1500.0, file_path=None, octave_guard=True):
     """
     Extract pitch using REAPER (pyreaper wrapper).
 
     This method is optional. If pyreaper is not installed, a clear error is raised
     only when the REAPER method is explicitly requested.
+
+    With ``octave_guard=True`` the contour is compared with the coarse
+    Praat contour of :func:`estimate_f0_anchor`. If more than 2 %
+    of the voiced frames are more than 400 cents away, REAPER is run again
+    in a range bounded by that contour (see :func:`_run_with_octave_guard`).
+    ``False`` reproduces the contour of the first pass. The outcome is
+    stored in ``LAST_OCTAVE_GUARD_INFO``.
     """
     if not PYREAPER_AVAILABLE:
         raise ImportError(
@@ -495,18 +708,30 @@ def extract_pitch_with_reaper(audio_data, sr, fmin=50.0, fmax=1500.0, file_path=
 
     audio_data_int16 = np.int16(np.clip(audio_data / max_abs, -1.0, 1.0) * 32767)
 
-    try:
-        reaper_output = pyreaper.reaper(audio_data_int16, sr, minf0=fmin, maxf0=fmax)
-    except Exception as e:
-        print(f"REAPER pitch extraction failed: {str(e)}")
-        raise
+    def _extract(search_fmin, search_fmax):
+        try:
+            reaper_output = pyreaper.reaper(
+                audio_data_int16, sr, minf0=float(search_fmin), maxf0=float(search_fmax)
+            )
+        except Exception as e:
+            print(f"REAPER pitch extraction failed: {str(e)}")
+            raise
 
-    if len(reaper_output) < 4:
-        raise ValueError(f"Unexpected REAPER output format: got {len(reaper_output)} outputs")
+        if len(reaper_output) < 4:
+            raise ValueError(f"Unexpected REAPER output format: got {len(reaper_output)} outputs")
 
-    _, _, f0_times, f0_values = reaper_output[:4]
-    times = _as_float_array(f0_times)
-    f0 = _sanitize_pitch_track(f0_values, fmin=fmin, fmax=fmax)
+        _, _, f0_times, f0_values = reaper_output[:4]
+        return (
+            _as_float_array(f0_times),
+            _sanitize_pitch_track(f0_values, fmin=search_fmin, fmax=search_fmax),
+            {},
+        )
+
+    (times, f0, _details), guard_info = _run_with_octave_guard(
+        _extract, audio_data, sr, fmin, fmax, enabled=bool(octave_guard)
+    )
+    LAST_OCTAVE_GUARD_INFO.clear()
+    LAST_OCTAVE_GUARD_INFO.update(guard_info, tracker="reaper")
 
     _save_pitch_txt(file_path, "_pitch_reaper.txt", times, f0)
 

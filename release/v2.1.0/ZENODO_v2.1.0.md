@@ -37,6 +37,7 @@ Main changes.
 
 (3) Pitch trackers:
 - The pYIN frame length is adaptive, which reduces the extent bias from about -33 % to -45 % to a few percent.
+- An octave guard compares pYIN and REAPER contours with a coarse Praat contour and repeats the extraction in a narrower range when they are on a harmonic or a subharmonic.
 - HPS, SFEEDS and the harmonic fallback use sub-bin interpolation.
 - The adaptive Praat floor is also used in Research Mode.
 
@@ -50,7 +51,7 @@ Main changes.
 
 Values from 2.0.x and 2.1.0 are not interchangeable for the half-extent of asymmetric vibrato, rate variability, jitter, rHE and Core FM.
 
-Validation. Two regression suites (tests/validation_suite.py, 8 checks; tests/validation_audit_2_1.py, 20 checks) use synthetic signals with known rate, extent and shape, and all checks pass. Builds for Windows and for macOS (Apple Silicon and Intel) run both suites and a headless self-test of the packaged application, which tracks a synthetic 5.5 Hz, 50-cent vibrato tone with Praat. Validation on real voices with reference values remains to be done. Core FM is an exploratory composite index without perceptual validation.
+Validation. Two regression suites (tests/validation_suite.py, 8 checks; tests/validation_audit_2_1.py, 22 checks) use synthetic signals with known rate, extent and shape, and all checks pass. Builds for Windows and for macOS (Apple Silicon and Intel) run both suites and a headless self-test of the packaged application, which tracks a synthetic 5.5 Hz, 50-cent vibrato tone with Praat. Validation on real voices with reference values remains to be done. Core FM is an exploratory composite index without perceptual validation.
 
 Known limitations:
 - SFEEDS extent is biased by -12 % to -19 % (0.1 s frame).
