@@ -213,7 +213,7 @@ def extract_pitch_with_praat_adaptive(
 
 
 ########################################
-# OCTAVE GUARD (VibratoScope 2.1.0, C25)
+# OCTAVE GUARD (VibratoScope 2.1.1, C25)
 ########################################
 
 OCTAVE_GUARD_MAX_DEVIATION_CENTS = 400.0

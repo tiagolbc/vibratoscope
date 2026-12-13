@@ -1,4 +1,4 @@
-; VibratoScope 2.1.0 - NSIS installer (user-level installation)
+; VibratoScope 2.1.1 - NSIS installer (user-level installation)
 ; Author: Tiago Lima Bicalho Cruz
 ; Build from the repository root after PyInstaller:
 ;   "C:\Program Files (x86)\NSIS\makensis.exe" installer\VibratoScope_Installer.nsi
@@ -9,7 +9,7 @@ Unicode true
 !include "x64.nsh"
 
 !define APPNAME "VibratoScope"
-!define APPVER "2.1.0"
+!define APPVER "2.1.1"
 !define COMPANY "Tiago Lima Bicalho Cruz"
 !define EXENAME "VibratoScope.exe"
 !define SRCDIR "..\dist\VibratoScope"
@@ -23,7 +23,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 BrandingText "${APPNAME} ${APPVER}"
 
-VIProductVersion "2.1.0.0"
+VIProductVersion "2.1.1.0"
 VIAddVersionKey "ProductName" "${APPNAME}"
 VIAddVersionKey "ProductVersion" "${APPVER}"
 VIAddVersionKey "FileVersion" "${APPVER}"

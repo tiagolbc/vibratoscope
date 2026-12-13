@@ -10,6 +10,7 @@ This record lists every analytic change made between the local 2.6 development s
 2. Local 2.6 development sources. These add an adaptive Praat floor in User Mode, robust 75th-percentile normalization in `vibrato_dynamics.py` and time-axis repair. They were imported unchanged as the starting point of this branch.
 3. Published 2.0.3 (Zenodo 10.5281/zenodo.23670255). Its only analytic change is the Core FM phase-continuity scale (entry C12). The 2.6 sources did not contain it, so it was applied here unchanged.
 4. Version 2.1.0. This version contains the corrections below and the port of the cycle model of VibratoScope Web 0.9.9, developed with Peter Pabon.
+5. Version 2.1.1. This version adds entry C25 (octave guard for pYIN and REAPER) to 2.1.0. No other analytic code changed.
 
 Core FM weights, caps and labels are unchanged from 2.0.3: dynamic stability 0.25, nonlinear regularity 0.20, phase-slip continuity 0.10 and rolling consistency 0.45.
 
@@ -341,7 +342,7 @@ The published Core FM index is computed by the integrated-regularity layer from 
 - **Change.** Boolean values are shown as "yes" or "no" when the dialog opens.
 - **Result.** With the three modules enabled, reopening and confirming the dialog keeps them enabled; with them disabled, they stay disabled. No analysis code changed.
 
-### C25. Octave guard for pYIN and REAPER (`pitch.py`, `gui_pyside6_fixed.py`)
+### C25. Octave guard for pYIN and REAPER, added in 2.1.1 (`pitch.py`, `gui_pyside6_fixed.py`)
 
 - **Problem.**
   - With the default search range of 50 to 1,500 Hz, pYIN followed the second or third harmonic of two baritone notes of the singing set (medians of 432 Hz and 1,036 Hz, where Praat gave 215 Hz and 353 Hz). REAPER followed subharmonics of the synthetic /i/ at C4 (median of 65 Hz for a 262 Hz voice) and jumped by an octave in 3 to 25 % of the frames of six sung notes.
@@ -407,7 +408,7 @@ The SD is reported as `F0NoiseFloor_SD_cents`, its ratio to the mean half-extent
 | `edge_guard_periods` | 1.0 | 0 |
 | `praat_fixed_floor` | False | True |
 | `extract_pitch_with_yin(frame_length=...)` | automatic | 2048 |
-| `f0_octave_guard` (pYIN, REAPER) | True | False |
+| `f0_octave_guard` (pYIN, REAPER; 2.1.1) | True | False |
 | `cycle_synchronous_smoothing` (dynamics) | True | False |
 | `stable_stats_exclude_edge_guard` (dynamics) | True | False |
 | `rfc_within_cycle` (dynamics) | True | False |

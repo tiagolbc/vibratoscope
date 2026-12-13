@@ -1,8 +1,8 @@
-# 🎵 VibratoScope 2.1.0
+# 🎵 VibratoScope 2.1.1
 
 **VibratoScope** is an open-source Python environment for high-resolution analysis of vocal vibrato, designed for voice science, singing voice research, vocal pedagogy, and professional voice applications.
 
-Version **2.1.0** is a research release. A scientific audit of 2.0.2 led to measurement corrections, the port of the cycle model of VibratoScope Web 0.9.9 (developed with Peter Pabon), a corrected Core FM definition, and an extended validation suite. Every analytic change is documented in [`CORRECTIONS_2_1_0.md`](CORRECTIONS_2_1_0.md).
+Version **2.1.1** adds an octave guard for the pYIN and REAPER trackers to 2.1.0 (correction C25). Version 2.1.0 is a research release. A scientific audit of 2.0.2 led to measurement corrections, the port of the cycle model of VibratoScope Web 0.9.9 (developed with Peter Pabon), a corrected Core FM definition, and an extended validation suite. Every analytic change is documented in [`CORRECTIONS_2_1_0.md`](CORRECTIONS_2_1_0.md).
 
 > **JOSS submission snapshot:** the historical software version associated with JOSS review **openjournals/joss-reviews#10085** is preserved unchanged in the branch [`joss-submission-10085`](https://github.com/tiagolbc/vibratoscope/tree/joss-submission-10085). The `main` branch now tracks active VibratoScope development.
 
@@ -13,7 +13,7 @@ Version **2.1.0** is a research release. A scientific audit of 2.0.2 led to meas
 
 ## Current desktop version
 
-**VibratoScope 2.1.0**
+**VibratoScope 2.1.1**
 
 Main launcher:
 
@@ -52,13 +52,13 @@ gui_pyside6_fixed.py
 - Audio recording support.
 - English and Brazilian Portuguese manuals included with the release.
 
-## What changed in 2.1.0
+## What changed in 2.1.0 and 2.1.1
 
-The corrections are listed in [`CORRECTIONS_2_1_0.md`](CORRECTIONS_2_1_0.md) (entries C1 to C25). Each entry gives the module, the problem with test values, the change, the result, and the option that restores the earlier behaviour. The main changes are:
+The corrections are listed in [`CORRECTIONS_2_1_0.md`](CORRECTIONS_2_1_0.md) (entries C1 to C24 for 2.1.0, and C25 for 2.1.1). Each entry gives the module, the problem with test values, the change, the result, and the option that restores the earlier behaviour. The main changes are:
 
 - **Rate and extent of asymmetric vibrato.** Extrema are read on the raw contour. For a vibrato with a 25 % rise fraction, the half-extent is 47.1 cents (2.0.2: 34.3 cents) and the rate is 5.503 Hz (true value 5.5 Hz).
 - **Edge handling and rHE.** Band-pass edge transients no longer inflate rate variability. The rHE middle line no longer has a -18 % bias.
-- **Pitch trackers.** The pYIN extent bias falls from about -33 % to -45 % to a few percent. HPS, SFEEDS and the harmonic fallback use sub-bin interpolation. The adaptive Praat floor is also used in Research Mode. pYIN and REAPER contours are compared with a coarse Praat contour and, when they are on a harmonic or a subharmonic, extracted again in a narrower range (C25).
+- **Pitch trackers.** The pYIN extent bias falls from about -33 % to -45 % to a few percent. HPS, SFEEDS and the harmonic fallback use sub-bin interpolation. The adaptive Praat floor is also used in Research Mode. pYIN and REAPER contours are compared with a coarse Praat contour and, when they are on a harmonic or a subharmonic, extracted again in a narrower range (C25, added in 2.1.1).
 - **Core FM.** The dynamic rate and extent that feed Core FM are averaged over one vibrato period, so periodic non-sinusoidal vibrato is no longer scored as irregular. Weights, caps and labels are unchanged. Setting `corefm_definition = "2.0.3"` reproduces the published 2.0.3 values.
 - **Other modules.** Corrections were made to Sample Entropy, the regularity PCA, AM/FM coupling, the Research Profile, vibrato dynamics, modulation shape and the complexity panel.
 
@@ -70,7 +70,7 @@ Two reproducible regression suites are included:
 
 ```bash
 python tests/validation_suite.py       # 8 checks from 2.0.2
-python tests/validation_audit_2_1.py   # 22 checks for the 2.1.0 corrections
+python tests/validation_audit_2_1.py   # 22 checks for the 2.1.0 and 2.1.1 corrections
 ```
 
 All checks use synthetic signals with known rate, extent and shape. Further outputs are in `VALIDATION_RESULTS.csv` and `CORRECTIONS_AND_VALIDATION.md`.
