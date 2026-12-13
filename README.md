@@ -54,11 +54,11 @@ gui_pyside6_fixed.py
 
 ## What changed in 2.1.0
 
-The corrections are listed in [`CORRECTIONS_2_1_0.md`](CORRECTIONS_2_1_0.md) (entries C1 to C24). Each entry gives the module, the problem with test values, the change, the result, and the option that restores the earlier behaviour. The main changes are:
+The corrections are listed in [`CORRECTIONS_2_1_0.md`](CORRECTIONS_2_1_0.md) (entries C1 to C25). Each entry gives the module, the problem with test values, the change, the result, and the option that restores the earlier behaviour. The main changes are:
 
 - **Rate and extent of asymmetric vibrato.** Extrema are read on the raw contour. For a vibrato with a 25 % rise fraction, the half-extent is 47.1 cents (2.0.2: 34.3 cents) and the rate is 5.503 Hz (true value 5.5 Hz).
 - **Edge handling and rHE.** Band-pass edge transients no longer inflate rate variability. The rHE middle line no longer has a -18 % bias.
-- **Pitch trackers.** The pYIN extent bias falls from about -33 % to -45 % to a few percent. HPS, SFEEDS and the harmonic fallback use sub-bin interpolation. The adaptive Praat floor is also used in Research Mode.
+- **Pitch trackers.** The pYIN extent bias falls from about -33 % to -45 % to a few percent. HPS, SFEEDS and the harmonic fallback use sub-bin interpolation. The adaptive Praat floor is also used in Research Mode. pYIN and REAPER contours are compared with a coarse Praat contour and, when they are on a harmonic or a subharmonic, extracted again in a narrower range (C25).
 - **Core FM.** The dynamic rate and extent that feed Core FM are averaged over one vibrato period, so periodic non-sinusoidal vibrato is no longer scored as irregular. Weights, caps and labels are unchanged. Setting `corefm_definition = "2.0.3"` reproduces the published 2.0.3 values.
 - **Other modules.** Corrections were made to Sample Entropy, the regularity PCA, AM/FM coupling, the Research Profile, vibrato dynamics, modulation shape and the complexity panel.
 
@@ -70,7 +70,7 @@ Two reproducible regression suites are included:
 
 ```bash
 python tests/validation_suite.py       # 8 checks from 2.0.2
-python tests/validation_audit_2_1.py   # 20 checks for the 2.1.0 corrections
+python tests/validation_audit_2_1.py   # 22 checks for the 2.1.0 corrections
 ```
 
 All checks use synthetic signals with known rate, extent and shape. Further outputs are in `VALIDATION_RESULTS.csv` and `CORRECTIONS_AND_VALIDATION.md`.

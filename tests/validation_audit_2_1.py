@@ -376,6 +376,73 @@ def test_options_dialog_keeps_enabled_modules():
         assert all(dialog.result[k] is value for k in keys)
 
 
+def test_octave_guard_rule():
+    """C25: a contour on the third harmonic is repeated in a range around the reference."""
+    y, sr = _synth_voice(dur=2.0)
+    t = np.arange(0.0, 2.0, 0.005)
+    true = 220.0 * 2.0 ** (50.0 * np.sin(2 * np.pi * 5.5 * t) / 1200.0)
+    calls = []
+
+    def harmonic_tracker(lo, hi):
+        calls.append((lo, hi))
+        return t, (3.0 * true if hi > 700.0 else true).copy(), {}
+
+    (_, f0, _), info = pitch._run_with_octave_guard(harmonic_tracker, y, sr, 50.0, 1500.0)
+    assert info["status"] == "corrected" and info["applied"] and len(calls) == 2
+    _check(float(np.median(f0)), 215.0, 225.0, "octave guard corrected median F0")
+    _check(info["off_fraction_first_pass"], 0.99, 1.0, "octave guard first-pass fraction")
+    _check(info["search_floor_hz"], 0.75 * 220.0, 213.0, "octave guard floor")
+    _check(info["search_ceiling_hz"], 227.0, 1.5 * 220.0, "octave guard ceiling")
+
+    def good_tracker(lo, hi):
+        calls.append((lo, hi))
+        return t, true.copy(), {}
+
+    calls.clear()
+    (_, f0, _), info = pitch._run_with_octave_guard(good_tracker, y, sr, 50.0, 1500.0)
+    assert info["status"] == "agrees" and not info["applied"] and len(calls) == 1
+    assert np.array_equal(f0, true)
+
+    (_, f0, _), info = pitch._run_with_octave_guard(harmonic_tracker, y, sr, 50.0, 1500.0, enabled=False)
+    assert info["status"] == "disabled" and not info["applied"]
+    _check(float(np.median(f0)), 650.0, 670.0, "octave guard disabled median F0")
+
+    lo, hi = pitch._octave_guard_range(np.array([200.0, 220.0]), 50.0, 1500.0)
+    _check(lo, 181.6, 181.7, "narrow-contour floor")
+    _check(hi, 256.9, 257.0, "narrow-contour ceiling")
+    lo, hi = pitch._octave_guard_range(np.array([200.0, 400.0]), 50.0, 1500.0)
+    _check(lo, 150.0, 150.0, "wide-contour floor")
+    _check(hi, 600.0, 600.0, "wide-contour ceiling")
+
+
+def test_octave_guard_pyin_dominant_harmonic():
+    """C25: pYIN follows a dominant third harmonic; the guard returns the fundamental."""
+    sr = 22050
+    t = np.arange(int(3.0 * sr)) / sr
+    f = 349.0 * 2.0 ** (50.0 * np.sin(2 * np.pi * 5.5 * t) / 1200.0)
+    ph = 2 * np.pi * np.cumsum(f) / sr
+    amps = {1: 0.1, 2: 0.15, 3: 1.0, 4: 0.1, 5: 0.1, 6: 0.3, 7: 0.1, 8: 0.1, 9: 0.1}
+    y = sum(a * np.sin(h * ph) for h, a in amps.items())
+    y = 0.8 * y / np.max(np.abs(y))
+
+    _, f0 = pitch.extract_pitch_with_yin(y, sr, 50.0, 1500.0, octave_guard=False)
+    _check(float(np.nanmedian(f0)), 3 * 349.0 * 0.97, 3 * 349.0 * 1.03, "pYIN first pass (third harmonic)")
+    assert pitch.LAST_OCTAVE_GUARD_INFO["status"] == "disabled"
+
+    tg, fg = pitch.extract_pitch_with_yin(y, sr, 50.0, 1500.0)
+    info = dict(pitch.LAST_OCTAVE_GUARD_INFO)
+    assert info["status"] == "corrected" and info["tracker"] == "yin", info
+    _check(float(np.nanmedian(fg)), 345.0, 353.0, "pYIN guarded median F0")
+    _check(_fitted_extent(np.asarray(tg), np.asarray(fg), 5.5), 46.0, 51.0, "pYIN guarded fitted extent")
+
+    # A voice that pYIN tracks correctly is returned unchanged.
+    yv, srv = _synth_voice()
+    _, f_off = pitch.extract_pitch_with_yin(yv, srv, 50.0, 1500.0, octave_guard=False)
+    _, f_on = pitch.extract_pitch_with_yin(yv, srv, 50.0, 1500.0)
+    assert pitch.LAST_OCTAVE_GUARD_INFO["status"] == "agrees"
+    assert np.array_equal(np.nan_to_num(f_off), np.nan_to_num(f_on))
+
+
 def main():
     tests = [
         test_sine_full_cycle_and_edges,
@@ -398,6 +465,8 @@ def main():
         test_modulation_shape_frequency_and_asymmetry,
         test_corefm_period_synchronous_default,
         test_options_dialog_keeps_enabled_modules,
+        test_octave_guard_rule,
+        test_octave_guard_pyin_dominant_harmonic,
     ]
     for test in tests:
         test()

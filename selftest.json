@@ -1,0 +1,9 @@
+{
+  "version": "2.1.0",
+  "praat_voiced_frames": 593,
+  "praat_median_f0_hz": 220.2058940030461,
+  "dynamics_rate_hz": 5.499506282886342,
+  "dynamics_extent_cents": 49.05812443015693,
+  "core_fm": 93.99947064527913,
+  "passed": true
+}

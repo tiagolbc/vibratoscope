@@ -10,6 +10,7 @@ VibratoScope 2.1.0 is a research release. A scientific audit of 2.0.2 led to mea
 - **Primary rate.** Rate now comes from complete cycles, measured between extrema of the same kind. New outputs include same-anchor period jitter and extent shimmer, cycle-shape asymmetry and a shape codebook.
 - **Pitch trackers.**
   - The pYIN extent bias falls from about -33 % to -45 % to a few percent.
+  - pYIN and REAPER contours are compared with a coarse Praat contour. When more than 2 % of the frames are on a harmonic or a subharmonic, the tracker is run again in a narrower range, and the outcome is reported as `F0_OctaveGuard_Status` (C25).
   - HPS, SFEEDS and the harmonic fallback use sub-bin interpolation.
   - The adaptive Praat floor is also used in Research Mode.
 - **Core FM.**
@@ -29,7 +30,7 @@ Values from 2.0.x and 2.1.0 are not interchangeable for the half-extent of asymm
 ## Validation
 
 - `tests/validation_suite.py`: 8 checks.
-- `tests/validation_audit_2_1.py`: 20 checks.
+- `tests/validation_audit_2_1.py`: 22 checks.
 
 Both suites use synthetic signals with known rate, extent and shape. Every build runs both suites. It then runs a headless self-test of the packaged application, which tracks a synthetic 5.5 Hz, 50-cent vibrato tone with Praat.
 

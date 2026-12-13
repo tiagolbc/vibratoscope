@@ -4002,6 +4002,23 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         except Exception:
             raise ValueError("Invalid Fmin/Fmax. Please enter valid numeric bounds.")
 
+    def _octave_guard_enabled(self):
+        """VibratoScope 2.1.0 (C25): octave guard for pYIN and REAPER.
+
+        ``f0_octave_guard=False`` in the analysis options returns the
+        contour of the first pass, as before C25.
+        """
+        return bool(self.analysis_options.get("f0_octave_guard", True))
+
+    def _octave_guard_field(self, key, default=np.nan):
+        """Octave-guard outcome of the last pYIN or REAPER extraction."""
+        info = getattr(__import__("pitch"), "LAST_OCTAVE_GUARD_INFO", {})
+        if self.actual_pitch_method.get() not in ("yin", "reaper"):
+            return default
+        if info.get("tracker") != self.actual_pitch_method.get():
+            return default
+        return info.get(key, default)
+
     def _extract_pitch_for_current_method(self, audio_data, sr, file_path, fmin, fmax, allow_fallback=True):
         method = self.pitch_method.get().strip().lower()
         if method == "praat":
@@ -4037,13 +4054,13 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 if not allow_fallback:
                     raise
                 try:
-                    times, pitch_hz = extract_pitch_with_yin(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path)
+                    times, pitch_hz = extract_pitch_with_yin(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path, octave_guard=self._octave_guard_enabled())
                     self.actual_pitch_method.set("yin")
                     return times, np.asarray(pitch_hz, dtype=float)
                 except Exception as exc2:
                     print(f"YIN fallback failed: {exc2}")
                     try:
-                        times, pitch_hz = extract_pitch_with_reaper(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path)
+                        times, pitch_hz = extract_pitch_with_reaper(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path, octave_guard=self._octave_guard_enabled())
                         self.actual_pitch_method.set("reaper")
                         return times, np.asarray(pitch_hz, dtype=float)
                     except Exception as exc3:
@@ -4052,7 +4069,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                         self.actual_pitch_method.set("hps")
                         return times, np.asarray(pitch_hz, dtype=float)
         if method == "yin":
-            times, pitch_hz = extract_pitch_with_yin(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path)
+            times, pitch_hz = extract_pitch_with_yin(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path, octave_guard=self._octave_guard_enabled())
             self.actual_pitch_method.set("yin")
             return times, np.asarray(pitch_hz, dtype=float)
         if method == "hps":
@@ -4060,14 +4077,14 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             self.actual_pitch_method.set("hps")
             return times, np.asarray(pitch_hz, dtype=float)
         if method == "reaper":
-            times, pitch_hz = extract_pitch_with_reaper(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path)
+            times, pitch_hz = extract_pitch_with_reaper(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path, octave_guard=self._octave_guard_enabled())
             self.actual_pitch_method.set("reaper")
             return times, np.asarray(pitch_hz, dtype=float)
         if method == "sfeeds":
             times, pitch_hz = extract_pitch_with_sfeeds(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path)
             self.actual_pitch_method.set("sfeeds")
             return times, np.asarray(pitch_hz, dtype=float)
-        times, pitch_hz = extract_pitch_with_yin(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path)
+        times, pitch_hz = extract_pitch_with_yin(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path, octave_guard=self._octave_guard_enabled())
         self.actual_pitch_method.set("yin")
         return times, np.asarray(pitch_hz, dtype=float)
 
@@ -4982,6 +4999,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "PraatAdaptiveFloorUsed": summary_data.get("PraatAdaptiveFloorUsed", False),
             "PraatPitchFloor_Hz": summary_data.get("PraatPitchFloor_Hz", np.nan),
             "PraatPreliminaryMedianF0_Hz": summary_data.get("PraatPreliminaryMedianF0_Hz", np.nan),
+            "F0_OctaveGuard_Status": summary_data.get("F0_OctaveGuard_Status", "not_applicable"),
             "ExtentMode": summary_data.get("ExtentMode", "HOE"),
             "ExtentSource": summary_data.get("ExtentSource", "raw"),
 
@@ -9491,6 +9509,12 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 if self.actual_pitch_method.get() == "yin"
                 else np.nan
             ),
+            "F0_OctaveGuard_Status": str(self._octave_guard_field("status", "not_applicable")),
+            "F0_OctaveGuard_ReferenceMedianF0_Hz": float(self._octave_guard_field("anchor_median_f0_hz")),
+            "F0_OctaveGuard_OffFraction_FirstPass": float(self._octave_guard_field("off_fraction_first_pass")),
+            "F0_OctaveGuard_OffFraction_Final": float(self._octave_guard_field("off_fraction_final")),
+            "F0_OctaveGuard_SearchFloor_Hz": float(self._octave_guard_field("search_floor_hz")),
+            "F0_OctaveGuard_SearchCeiling_Hz": float(self._octave_guard_field("search_ceiling_hz")),
             "ExtentMode": analysis_options["extent_mode"].upper(),
             "ExtentSource": analysis_options["extent_source"],
             "ResampleMethod": analysis_options["resample_method"],
