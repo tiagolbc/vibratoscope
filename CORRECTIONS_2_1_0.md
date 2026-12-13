@@ -357,6 +357,10 @@ The published Core FM index is computed by the integrated-regularity layer from 
 - **Result.** MADDE set (27 files) and singing set (16 notes), 22.05 kHz, range 50 to 1,500 Hz:
   - pYIN: 41 contours agree with the reference and are bit-identical to the first pass. The two baritone notes are corrected (medians of 215 Hz and 353 Hz; frames away from the reference 100 % before, 0 % after).
   - REAPER: 34 contours agree and are bit-identical. Eight are corrected (two synthetic /i/ at C4 and six sung notes; frames away from the reference 3 to 93 % before, 0 % after). One, the synthetic /i/ at C4 with 5 Hz vibrato, is `unresolved`: in the narrower range REAPER marks 82 % of the frames unvoiced, so the first pass is returned and flagged.
+- **Effect on the complete measurement** (same 43 files, User Mode pipeline, archived regions; 172 estimator-file combinations):
+  - Praat and HPS: all 86 measurements are identical to 2.1.0.
+  - pYIN: 41 measurements are identical. For the two baritone notes, the rate difference from the reference changed from +2.42 Hz to +0.01 Hz and from +0.06 Hz to +0.12 Hz.
+  - REAPER: 34 measurements are identical. The largest absolute rate error in the synthetic set fell from 1.39 Hz to 0.27 Hz and the largest half-extent error from 169 cents to 48 cents, after exclusion of the unresolved file. One corrected sung note has fewer than two complete cycles and falls back to the half-cycle rate.
 - **Limits.**
   - The guard depends on the Praat contour. If Praat and the tracker follow the same harmonic, no error is detected. In a synthetic voice at 349 Hz with the fundamental 26 dB below the third harmonic, Praat and pYIN both followed the third harmonic for a 100-cent vibrato. With the fundamental 20 dB below, Praat followed the fundamental in all cases tested (30 and 100 cents, 1 to 4 s).
   - The guard removes octave errors only. In the two corrected synthetic /i/ at C4, about 6 % of the REAPER frames still deviate by up to 190 cents from the Praat contour in isolated frames, inside the narrower range. Half-extent from REAPER remains unreliable for these signals.
