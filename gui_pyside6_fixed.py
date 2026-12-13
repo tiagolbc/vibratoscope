@@ -167,7 +167,7 @@ from vibrato_advanced_options import (
     ADVANCED_CREDITS_ADDITION,
 )
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 
 UI_BG = "#09111f"
 UI_PANEL = "#0f1b2d"
@@ -4003,7 +4003,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             raise ValueError("Invalid Fmin/Fmax. Please enter valid numeric bounds.")
 
     def _octave_guard_enabled(self):
-        """VibratoScope 2.1.0 (C25): octave guard for pYIN and REAPER.
+        """VibratoScope 2.1.1 (C25): octave guard for pYIN and REAPER.
 
         ``f0_octave_guard=False`` in the analysis options returns the
         contour of the first pass, as before C25.

@@ -4,7 +4,7 @@
 #   chmod +x packaging/build_macos.sh && ./packaging/build_macos.sh
 set -e
 cd "$(dirname "$0")/.."
-VERSION="2.1.0"
+VERSION="2.1.1"
 # numba/llvmlite no longer publish macOS Intel wheels for their newest releases;
 # --only-binary makes pip pick the newest version that has a wheel for this platform.
 python3 -m pip install --only-binary=numba,llvmlite -r requirements.txt pyinstaller pillow
