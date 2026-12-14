@@ -139,11 +139,11 @@ def test_d01_recurrence_threshold_is_a_quantile():
 # ----------------------------------------------------------------------
 
 def test_d02_line_length_in_periods():
-    """L of a perfect sinusoid is the 4-period cap for every duration and rate (2.1.1: 92 / 192 / 392 samples)."""
+    """L of a perfect sinusoid is the 3-period cap for every duration and rate (2.1.1: 92 / 192 / 392 samples)."""
     for rate in (5.0, 5.5, 7.5):
         for dur in (2.0, 4.0, 8.0):
             r = _reg(*_sine(rate=rate, dur=dur))
-            _check(r.line_length, 3.99, 4.01, f"L (periods), {rate} Hz, {dur} s")
+            _check(r.line_length, 2.99, 3.01, f"L (periods), {rate} Hz, {dur} s")
     # An irregular vibrato: L does not grow with the number of cycles.
     short = np.mean([_reg(*_jittered(cv=0.05, ncyc=25, seed=s)[:2]).line_length for s in range(4)])
     long_ = np.mean([_reg(*_jittered(cv=0.05, ncyc=75, seed=s)[:2]).line_length for s in range(4)])
@@ -412,7 +412,7 @@ def test_nonlinear_measures_do_not_depend_on_sampling_rate():
     for fs in (50.0, 100.0, 200.0):
         r = _reg(*_sine(dur=6.0), resample_fs=fs)
         _check(r.sample_entropy, 0.0, 0.005, f"SampEn of a perfect sinusoid at {fs} Hz")
-        _check(r.line_length, 3.99, 4.01, f"L of a perfect sinusoid at {fs} Hz")
+        _check(r.line_length, 2.99, 3.01, f"L of a perfect sinusoid at {fs} Hz")
     # Same vibrato at another rate: same values.
     a = _reg(*_jittered(rate=4.5, cv=0.05, seed=3)[:2])
     b = _reg(*_jittered(rate=7.0, cv=0.05, seed=3)[:2])
@@ -460,6 +460,166 @@ def test_outlier_filter_keeps_a_second_note():
     assert kept == [], "a half-cycle without a rate was kept"
 
 
+# ----------------------------------------------------------------------
+# Second round (end-to-end grid of synthetic voices)
+# ----------------------------------------------------------------------
+
+def _shaped(dur=4.0, rate=5.5, ext=50.0, h2=0.0, onset_s=0.0, gaps=()):
+    """ext [sin p + h2 cos 2p], optionally starting after a straight stretch or interrupted.
+
+    The vibrato sets in over 0.3 s after ``onset_s``; each (start, end) in
+    ``gaps`` removes the vibrato with 80 ms raised-cosine ramps. With
+    h2 = 0.4 every crest has two equal maxima and the trough is deep and
+    narrow; true half-extent = ext (1.4 + 0.7125) / 2.
+    """
+    t = np.arange(0.0, dur, 1.0 / TRACK_FS)
+    p = 2.0 * np.pi * rate * t
+    x = ext * (np.sin(p) + h2 * np.cos(2.0 * p))
+    if onset_s > 0:
+        x = x * np.clip((t - onset_s) / 0.3, 0.0, 1.0)
+    for g0, g1 in gaps:
+        w = np.where((t >= g0) & (t <= g1), 0.0, 1.0)
+        k = int(0.08 * TRACK_FS)
+        ker = np.hanning(2 * k + 1)
+        x = x * np.convolve(w, ker / ker.sum(), mode="same")
+    return t, x
+
+
+def test_r2_nonlinear_measures_are_graded():
+    """No cliff: a negligible deviation costs nothing, and the index falls step by step.
+
+    Before: L fell from the cap to 0.7 and the index by 6 to 8 points for a
+    tracker noise of 0.16 cents or a fixed 20 % second harmonic.
+    """
+    perfect = _reg(*_sine())
+    _check(perfect.regularity_index, 99.9, 100.0, "index, perfect sinusoid")
+    for h2 in (0.1, 0.2, 0.4):
+        r = _reg(*_shaped(h2=h2))
+        _check(r.regularity_index, 99.8, 100.0, f"index, periodic contour with {h2} second harmonic")
+        _check(r.sample_entropy, 0.0, 0.005, f"SampEn, periodic contour with {h2} second harmonic")
+        _check(r.line_length, 2.99, 3.01, f"L, periodic contour with {h2} second harmonic")
+    means = []
+    for sd in (0.2, 1.0, 2.0, 5.0, 10.0, 20.0):
+        v = []
+        for seed in range(4):
+            t, c = _sine()
+            v.append(_reg(t, c + sd * np.random.default_rng(1000 + seed).standard_normal(t.size)).regularity_index)
+        means.append(float(np.mean(v)))
+    _check(means[0], 99.5, 100.0, "index with 0.2-cent frame noise (0.4 % of the half-extent)")
+    _check(means[1], 98.5, 100.0, "index with 1-cent frame noise")
+    _check(means[2], 96.0, 99.5, "index with 2-cent frame noise (2.1.1 definitions: about 87)")
+    _check(means[3], 85.0, 96.0, "index with 5-cent frame noise")
+    _check(means[4], 55.0, 80.0, "index with 10-cent frame noise")
+    _check(means[5], 30.0, 60.0, "index with 20-cent frame noise")
+    assert all(a > b for a, b in zip(means[:-1], means[1:])), means
+    # A period estimate that is off by one bad first cycle must not matter.
+    t, c = _sine()
+    c[:int(0.25 * TRACK_FS)] *= np.linspace(0.6, 1.0, int(0.25 * TRACK_FS))
+    _check(_reg(t, c).regularity_index, 99.0, 100.0, "index with a distorted first cycle")
+
+
+def test_r2_nonlinear_measures_only_where_vibrato_is():
+    """A straight stretch before the vibrato does not decide the value (before: 82.9 against 99.2)."""
+    a = _reg(*_shaped(onset_s=1.0))
+    b = _reg(*_shaped(onset_s=2.0))
+    _check(a.regularity_index, 99.5, 100.0, "index, vibrato after 1 s of straight tone")
+    _check(b.regularity_index, 99.5, 100.0, "index, vibrato after 2 s of straight tone")
+    _check(a.line_length - b.line_length, -0.05, 0.05, "L, 1 s against 2 s of straight tone")
+    assert a.regularity_label == b.regularity_label == "Highly regular / quasi-periodic"
+    _check(a.mean_rate_hz, 5.49, 5.51, "rate of the regularity layer after a vibrato onset")
+
+
+def test_r2_cycle_with_two_maxima():
+    """Crest with two equal maxima: the regularity layer and the primary model agree (before: 25.8 % against 0.4 %)."""
+    t, c = _shaped(h2=0.4)
+    r = _reg(t, c)
+    _, _, fc, _ = _pipeline(t, c)
+    _check(r.jitter_local_percent, 0.0, 0.3, "regularity-layer jitter, periodic two-maximum cycle")
+    _check(fc["FullCycle_Period_Jitter_SameAnchor_percent"], 0.0, 0.3, "primary jitter, same contour")
+    _check(r.mean_rate_hz - fc["FullCycle_Rate_Hz"], -0.005, 0.005, "rate, regularity layer minus primary")
+    _check(r.mean_extent_cents - fc["FullCycle_HalfExtent_cents"], -0.3, 0.3, "half-extent, layer minus primary")
+    _check(r.shimmer_local_percent, 0.0, 0.5, "regularity-layer shimmer, periodic two-maximum cycle")
+    assert r.regularity_label == "Highly regular / quasi-periodic", r.regularity_label
+    # Irregular contours: the two cycle definitions give the same jitter within a tenth.
+    for seed in range(3):
+        t, c, _ = _jittered(cv=0.05, seed=seed)
+        r = _reg(t, c)
+        _, full, _, _ = _pipeline(t, c)
+        peak = [w for w in full if w["anchor_kind"] == "peak"]
+        ref = summarize_full_cycles(peak)["FullCycle_Period_Jitter_SameAnchor_percent"]
+        _check(r.jitter_local_percent / ref, 0.9, 1.1, "jitter, regularity layer / primary peak-anchored cycles")
+
+
+def test_r2_interrupted_vibrato():
+    """Cycles on the fade into and out of an interruption are not measured.
+
+    Before: 5.55 Hz and CV 3.7 % (one interruption), 5.70 Hz and CV 7.1 %
+    (two), for a true 5.50 Hz without jitter.
+    """
+    cases = {"one interruption": ((1.5, 2.1),), "two interruptions": ((1.0, 1.5), (2.5, 3.0))}
+    for label, gaps in cases.items():
+        t, c = _shaped(gaps=gaps)
+        _, full, fc, _ = _pipeline(t, c)
+        _check(fc["FullCycle_Rate_Hz"], 5.495, 5.505, f"rate, {label}")
+        _check(fc["FullCycle_Rate_CV_percent"], 0.0, 0.3, f"CV of rate, {label}")
+        _check(fc["FullCycle_HalfExtent_cents"], 49.5, 50.5, f"half-extent, {label}")
+        for g0, g1 in gaps:
+            assert not any(w["start_time_s"] < g1 and w["end_time_s"] > g0 for w in full), "window spans an interruption"
+    # The same contour with the 2.1.x rule (voiced-segment boundaries only):
+    t, c = _shaped(gaps=cases["two interruptions"])
+    tu, cu = utils.resample_to_uniform_time(t, c, new_sr=int(FS), method="linear")
+    filt = filters.preprocess_vibrato_contour(cu, fs=FS, lowcut=3.0, highcut=9.0, order=4, median_kernel_size=0)
+    _, _, _, ext, tv, rv, idx = core.detect_vibrato_cycles(tu, cu, filt, prominence=5.0, distance=5, smoothing_window=3)
+    params = core.filter_vibrato_cycles(core.compute_cycle_parameters(tv, rv, ext, idx), 10.0, 300.0, 2.0, 15.0)
+    old, _ = core.exclude_edge_half_cycles(params, tu, cu, guard_periods=1.0, vibrato_gap_periods=None)
+    old_rate = summarize_full_cycles(full_cycle_measurements(half_cycles_from_params(old), tu, cu))["FullCycle_Rate_Hz"]
+    assert old_rate > 5.6, f"the test contour does not reproduce the bias ({old_rate})"
+    # Vibrato that sets in after a straight stretch: the cycles of the onset ramp are not measured either.
+    _, _, fc, _ = _pipeline(*_shaped(onset_s=1.0))
+    _check(fc["FullCycle_Rate_Hz"], 5.495, 5.505, "rate after a vibrato onset (before: 5.52)")
+    # A steady vibrato is not touched by the new rule.
+    t, c = _sine()
+    tu, cu = utils.resample_to_uniform_time(t, c, new_sr=int(FS), method="linear")
+    filt = filters.preprocess_vibrato_contour(cu, fs=FS, lowcut=3.0, highcut=9.0, order=4, median_kernel_size=0)
+    _, _, _, ext, tv, rv, idx = core.detect_vibrato_cycles(tu, cu, filt, prominence=5.0, distance=5, smoothing_window=3)
+    params = core.filter_vibrato_cycles(core.compute_cycle_parameters(tv, rv, ext, idx), 10.0, 300.0, 2.0, 15.0)
+    new, _ = core.exclude_edge_half_cycles(params, tu, cu, guard_periods=1.0)
+    old, _ = core.exclude_edge_half_cycles(params, tu, cu, guard_periods=1.0, vibrato_gap_periods=None)
+    assert len(new) == len(old), "the run guard removed half-cycles of a steady vibrato"
+
+
+def test_r2_outlier_filter_keeps_cycle_extremes():
+    """Deep narrow troughs of every cycle are contour, not outliers (before: cut, half-extent 45 for a true 52.8)."""
+    t, c = _shaped(h2=0.4)
+    f0 = _hz(c)
+    out = filters.filter_pitch_outliers(f0, threshold=5.0)
+    removed_by_window = float(np.mean(np.abs(f0 - np.median(f0)) > 5.0 * np.median(np.abs(f0 - np.median(f0)))))
+    assert removed_by_window > 0.02, "test setup: the global window does not reach the troughs"
+    _check(float(np.mean(~np.isfinite(out))), 0.0, 0.0, "fraction of frames removed from a periodic contour")
+    _, _, fc, _ = _pipeline(t, 1200.0 * np.log2(out / 220.0))
+    true_he = 50.0 * (1.4 + 0.7125) / 2.0
+    _check(fc["FullCycle_HalfExtent_cents"], true_he - 0.6, true_he + 0.6, "half-extent with deep troughs")
+    # A real glitch is still removed.
+    bad = f0.copy()
+    bad[300:303] *= 1.3
+    out = filters.filter_pitch_outliers(bad, threshold=5.0)
+    assert np.all(~np.isfinite(out[300:303])) and np.isfinite(out[299]) and np.isfinite(out[303])
+    # Octave errors: single frames and runs of 3 to 10 frames, up and down,
+    # on the symmetric and on the deep-trough contour, with and without times.
+    for contour in (_hz(_sine()[1]), f0):
+        for use_times in (False, True):
+            injected = contour.copy()
+            mask = np.zeros(injected.size, dtype=bool)
+            for start, length, factor in ((60, 1, 2.0), (131, 1, 0.5), (205, 3, 2.0), (290, 5, 0.5),
+                                          (377, 7, 2.0), (466, 10, 0.5), (560, 10, 2.0), (655, 4, 0.5)):
+                injected[start:start + length] *= factor
+                mask[start:start + length] = True
+            out = filters.filter_pitch_outliers(injected, threshold=5.0, times=t if use_times else None)
+            removed = ~np.isfinite(out)
+            assert np.all(removed[mask]), "an injected octave error was kept"
+            assert not np.any(removed[~mask]), "frames of the contour were removed with the octave errors"
+
+
 def main():
     tests = [
         test_d01_recurrence_threshold_is_a_quantile,
@@ -478,6 +638,11 @@ def main():
         test_cycle_mean_absolute_deviation,
         test_noise_floor_pooling_and_cutoff,
         test_outlier_filter_keeps_a_second_note,
+        test_r2_nonlinear_measures_are_graded,
+        test_r2_nonlinear_measures_only_where_vibrato_is,
+        test_r2_cycle_with_two_maxima,
+        test_r2_interrupted_vibrato,
+        test_r2_outlier_filter_keeps_cycle_extremes,
     ]
     failed = 0
     for test in tests:

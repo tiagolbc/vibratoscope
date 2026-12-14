@@ -527,6 +527,89 @@ def test_figure_layout():
                 assert im.size == (5550, 3420), im.size
 
 
+# ---------------------------------------------------------------------------
+# Second round (grid of synthetic voices through the GUI)
+# ---------------------------------------------------------------------------
+
+def test_web_phase_with_a_short_gap_in_every_cycle():
+    """A periodic contour whose deep trough loses 5 frames (25 ms) in every
+    cycle, as the outlier filter does to sin + 0.4 cos2, keeps a phase
+    component of 100; the gaps are bridged up to 30 ms."""
+    t, f0 = synth(dur=4.0, h2=0.4)
+    full = cycles_of(t, f0)
+    cents = 1200.0 * np.log2(f0 / np.median(f0))
+    gapped = f0.copy()
+    troughs = [i for i in range(1, t.size - 1) if cents[i] < cents[i - 1] and cents[i] <= cents[i + 1] and cents[i] < -60]
+    for i in troughs:
+        gapped[i - 2:i + 3] = np.nan
+    assert len(troughs) >= 18 and np.isnan(gapped).sum() == 5 * len(troughs)
+    res = wc.compute_web_corefm(full, t, gapped, [(0.0, 4.0)])
+    _check(res["CoreFM_Web099_PhaseContinuity"], 99.0, 100.0, "web phase component with 25 ms gaps")
+    _check(res["CoreFM_Web099"], 97.0, 100.0, "web Core FM with 25 ms gaps")
+    assert res["CoreFM_Web099_Note"] == ""
+    for h2 in (0.1, 0.2, 0.4, 0.6):
+        _check(web(*synth(dur=4.0, h2=h2))["CoreFM_Web099_PhaseContinuity"], 99.0, 100.0,
+               f"web phase component, second harmonic {h2}")
+    assert np.array_equal(np.isnan(wc._bridge_short_gaps(np.array([1, np.nan, np.nan, 4, np.nan, np.nan, np.nan, 8.0]), 2)),
+                          [False, False, False, False, True, True, True, False])
+
+
+def _ramp(dur=4.0, ext_from=50.0, ext_to=50.0, rate_from=5.5, rate_to=5.5):
+    t = np.arange(0.0, dur, 1.0 / FS)
+    rate = rate_from + (rate_to - rate_from) * t / dur
+    phase = 2 * np.pi * np.cumsum(rate) / FS
+    ext = ext_from + (ext_to - ext_from) * t / dur
+    return t, 220.0 * 2.0 ** (ext * np.sin(phase) / 1200.0)
+
+
+def test_slow_trend_is_not_cycle_to_cycle_variability():
+    """A linear extent ramp or rate drift is reported as a trend and does
+    not lower dynamic stability or the rolling CVs."""
+    t = np.arange(0.0, 4.0, 0.01)
+    line = 10.0 + 10.0 * t
+    _check(float(np.max(np.abs(vir.slow_trend(t, line, 0.9) - line))), 0.0, 1e-9, "slow_trend of a straight line")
+    cases = {"extent 50 -> 10 c": dict(ext_from=50.0, ext_to=10.0), "extent 10 -> 50 c": dict(ext_from=10.0, ext_to=50.0),
+             "rate 5 -> 7 Hz": dict(rate_from=5.0, rate_to=7.0)}
+    for name, kw in cases.items():
+        tt, ff = _ramp(**kw)
+        integ = desktop(tt, ff)[0]
+        _check(integ.dynamic_stability_component, 98.0, 100.0, f"dynamic stability, {name}")
+        _check(integ.rolling_consistency_component, 97.0, 100.0, f"rolling consistency, {name}")
+        if "extent" in name:
+            _check(integ.dynamic_stability_cv_extent_percent, 0.0, 1.5, f"CV extent about the trend, {name}")
+            _check(integ.total_cv_extent_percent, 25.0, 50.0, f"total CV extent, {name}")
+            _check(integ.extent_trend_range_percent, 80.0, 140.0, f"extent trend range, {name}")
+            _check(abs(integ.rolling_extent_drift_cents_per_s), 9.0, 11.0, f"extent drift slope, {name}")
+        else:
+            _check(integ.dynamic_stability_cv_rate_percent, 0.0, 1.0, f"CV rate about the trend, {name}")
+            _check(integ.rate_trend_range_percent, 20.0, 40.0, f"rate trend range, {name}")
+            _check(integ.rolling_rate_drift_hz_per_s, 0.45, 0.55, f"rate drift slope, {name}")
+        res = web(tt, ff)
+        _check(res["CoreFM_Web099_DynamicStability"], 98.0, 100.0, f"web dynamic stability, {name}")
+        _check(res["CoreFM_Web099_RollingConsistency"], 97.0, 100.0, f"web rolling consistency, {name}")
+    # Cycle-to-cycle variability is still seen in full: 20 % extent variability.
+    with_trend = _mean_over_seeds(lambda a, b: desktop(a, b)[0].dynamic_stability_cv_extent_percent, ext_cyc_sd=0.2)
+    total = _mean_over_seeds(lambda a, b: desktop(a, b)[0].total_cv_extent_percent, ext_cyc_sd=0.2)
+    _check(with_trend / total, 0.75, 1.0, "share of cycle-to-cycle extent variability kept after the trend")
+
+
+def test_web_interruption_is_fragmentation_not_variability():
+    """Two stretches of the same regular vibrato with a second of straight
+    tone between them: fragmentation above zero, CVs and rolling untouched."""
+    t = np.arange(0.0, 5.0, 1.0 / FS)
+    on = (t < 2.0) | (t >= 3.0)
+    f0 = 220.0 * 2.0 ** (50.0 * on * np.sin(2 * np.pi * 5.5 * t) / 1200.0)
+    full = cycles_of(t, f0)
+    groups = wc.cycle_groups(sorted(full, key=lambda c: c["start_time_s"]))
+    assert groups.max() == 1, groups
+    res = wc.compute_web_corefm(full, t, f0, [(0.0, float(t[-1]))])
+    _check(res["CoreFM_Web099_Fragmentation"], 25.0, 100.0, "web fragmentation of an interrupted vibrato")
+    _check(res["CoreFM_Web099_RollingConsistency"], 97.0, 100.0, "web rolling consistency of an interrupted vibrato")
+    _check(res["CoreFM_Web099_DynamicStability"], 75.0, 95.0, "web dynamic stability of an interrupted vibrato")
+    whole = web(*synth(dur=5.0))
+    _check(whole["CoreFM_Web099_Fragmentation"], 0.0, 0.0, "web fragmentation of an uninterrupted vibrato")
+
+
 def main():
     tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]
     failed = 0

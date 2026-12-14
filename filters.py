@@ -73,7 +73,9 @@ def filter_pitch_outliers(
     pitch_values : array-like
         Pitch values in Hz.
     threshold : float
-        Threshold controlling rejection strength.
+        Threshold controlling rejection strength. With method 'mad', frames
+        outside median +/- threshold x MAD are removed unless they continue
+        the contour without a jump (see the comment in the code).
     method : str
         'mad' for global median absolute deviation filtering,
         'rolling_mad' for local windowed MAD filtering.
@@ -162,6 +164,7 @@ def filter_pitch_outliers(
         upper_bound = median_val + threshold * mad
 
         keep = np.isfinite(x) & (x >= lower_bound) & (x <= upper_bound) & (x > 0)
+        in_window = keep.copy()
         if times is not None:
             t = _as_float_array(times)
             if t.size == x.size:
@@ -184,6 +187,36 @@ def filter_pitch_outliers(
                     harmonic = any(abs(ratio / k - 1.0) < 0.06 for k in (2.0, 3.0, 0.5, 1.0 / 3.0))
                     if not harmonic:
                         keep[start:stop] |= inside
+        # 2.2.0: frames outside the window that continue the contour from a
+        # frame inside it without a jump are part of the contour, not
+        # outliers (an octave error or a spike is separated from the
+        # contour by a jump on both sides). The global window is 5 MAD around the median; for a
+        # vibrato whose cycle is not symmetric about its median (deep narrow
+        # troughs, for example) it cut the extreme of every cycle, and the
+        # half-extent was then measured on the interpolated stumps. A jump
+        # is a frame-to-frame step larger than 1.5 times the 99th percentile
+        # of the steps between consecutive frames inside the window (at
+        # least 10 cents).
+        flagged = valid_global & ~keep
+        if np.any(flagged):
+            logx = np.full(x.shape, np.nan)
+            logx[valid_global] = 1200.0 * np.log2(x[valid_global])
+            step = np.abs(np.diff(logx))
+            inlier_step = step[in_window[1:] & in_window[:-1] & np.isfinite(step)]
+            if inlier_step.size >= 10:
+                limit = max(10.0, 1.5 * float(np.percentile(inlier_step, 99)))
+                edges = np.flatnonzero(np.diff(np.concatenate([[0], flagged.astype(int), [0]])))
+                for start, stop in zip(edges[::2], edges[1::2]):
+                    # Keep the frames that can be reached from a frame inside
+                    # the window, on either side, without a jump.
+                    i = start
+                    while i < stop and i > 0 and keep[i - 1] and step[i - 1] <= limit:
+                        keep[i] = True
+                        i += 1
+                    j = stop - 1
+                    while j >= i and j + 1 < x.size and keep[j + 1] and step[j] <= limit:
+                        keep[j] = True
+                        j -= 1
         filtered = np.where(keep, x, np.nan)
 
     if debug:

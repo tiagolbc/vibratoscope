@@ -623,8 +623,9 @@ def filter_vibrato_cycles(
     return filtered
 
 
-def exclude_edge_half_cycles(cycle_params, contour_times, contour_values, guard_periods=1.0, max_gap_s=0.05):
-    """Remove half-cycles that lie too close to a voicing or file boundary.
+def exclude_edge_half_cycles(cycle_params, contour_times, contour_values, guard_periods=1.0, max_gap_s=0.05,
+                             vibrato_gap_periods=1.0):
+    """Remove half-cycles that lie too close to a boundary of the vibrato.
 
     VibratoScope 2.1.0.  Zero-phase band-pass filtering cannot be evaluated
     reliably within roughly one vibrato period of the start or end of a
@@ -634,6 +635,18 @@ def exclude_edge_half_cycles(cycle_params, contour_times, contour_values, guard_
     start of its voiced segment, or its second extremum less than that
     before the end.  The vibrato period is the reciprocal of the median
     half-cycle rate of the supplied cycles.
+
+    VibratoScope 2.2.0.  The same guard is applied where the vibrato itself
+    starts or stops inside a voiced segment (a straight stretch before the
+    vibrato sets in, or an interruption of the vibrato).  The supplied
+    half-cycles form runs; a run ends where the next half-cycle starts more
+    than ``vibrato_gap_periods`` vibrato periods after the previous one
+    ended, that is, where at least one complete cycle is missing.  The
+    extrema next to such a stretch belong to the fade of the vibrato: their
+    times are shifted by the changing extent, and they gave rates up to
+    25 % too high.  Half-cycles within ``guard_periods`` periods of the
+    first or last extremum of a run are excluded.  Set
+    ``vibrato_gap_periods`` to None to keep the 2.1.x behaviour.
 
     Returns
     -------
@@ -662,10 +675,30 @@ def exclude_edge_half_cycles(cycle_params, contour_times, contour_values, guard_
     rates = rates[np.isfinite(rates) & (rates > 0)]
     if rates.size == 0:
         return cycle_params, 0
-    guard_s = float(guard_periods) / float(np.median(rates))
+    period_s = 1.0 / float(np.median(rates))
+    guard_s = float(guard_periods) * period_s
+
+    # Runs of half-cycles without a missing complete cycle between them.
+    run_start = {}
+    run_end = {}
+    if vibrato_gap_periods is not None:
+        timed = [(float(cp.get("extrema_time_1_s", np.nan)), float(cp.get("extrema_time_2_s", np.nan)), i)
+                 for i, cp in enumerate(cycle_params)]
+        timed = sorted(x for x in timed if np.isfinite(x[0]) and np.isfinite(x[1]))
+        gap_s = float(vibrato_gap_periods) * period_s
+        run = []
+        for item in timed + [None]:
+            if item is not None and (not run or item[0] - run[-1][1] <= gap_s + 1e-9):
+                run.append(item)
+                continue
+            if run:
+                first, last = run[0][0], run[-1][1]
+                for _, _, i in run:
+                    run_start[i], run_end[i] = first, last
+            run = [item] if item is not None else []
 
     kept = []
-    for cp in cycle_params:
+    for i, cp in enumerate(cycle_params):
         t1 = float(cp.get("extrema_time_1_s", np.nan))
         t2 = float(cp.get("extrema_time_2_s", np.nan))
         if not (np.isfinite(t1) and np.isfinite(t2)):
@@ -678,6 +711,15 @@ def exclude_edge_half_cycles(cycle_params, contour_times, contour_values, guard_
         b = ends[seg[0]]
         if (t1 - a) < guard_s or (b - t2) < guard_s:
             continue
+        if i in run_start:
+            # A run boundary inside the voiced segment: the vibrato starts or
+            # stops there.  (A run that begins at the segment boundary is
+            # already covered by the rule above.)
+            starts_inside = (run_start[i] - a) >= guard_s
+            ends_inside = (b - run_end[i]) >= guard_s
+            if (starts_inside and (t1 - run_start[i]) < guard_s - 1e-9) or \
+                    (ends_inside and (run_end[i] - t2) < guard_s - 1e-9):
+                continue
         kept.append(cp)
     return kept, len(cycle_params) - len(kept)
 
