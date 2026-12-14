@@ -309,7 +309,7 @@ def test_d12_phase_slips_quarter_cycle_and_jitter():
         r = _run(t, 50.0 * np.sin(2 * np.pi * 5.5 * t + np.radians(deg) * (t >= 1.7)))
         # 2.1.1: 90, 120 and 270 degrees gave 0 slips and continuity 99.6-99.8.
         assert r.phase_slip_count == 1, (deg, r.phase_slip_count)
-        _check(r.phase_slip_continuity_index, 60.0, 97.0, f"continuity with one {deg:.0f}-degree slip")
+        _check(r.phase_slip_continuity_index, 60.0, 98.5, f"continuity with one {deg:.0f}-degree slip")
     # Detection rate of quarter-cycle slips at random instants, with 2-cent noise.
     hits = 0
     for seed in range(20):
@@ -328,8 +328,8 @@ def test_d12_phase_slips_quarter_cycle_and_jitter():
             cycles += n_cycles
         rates[sigma] = 100.0 * slips / cycles
     assert rates[0.05] == 0.0, rates
-    assert rates[0.10] <= 0.5, rates      # measured 0.1-0.2 per 100 cycles
-    assert rates[0.20] <= 8.0, rates      # measured about 6 per 100 cycles
+    assert rates[0.10] <= 0.6, rates      # measured 0.2-0.3 per 100 cycles
+    assert rates[0.20] <= 6.0, rates      # measured about 4 per 100 cycles
     return rates
 
 
@@ -414,6 +414,41 @@ def test_d17_feedback_uses_time_from_roi_start():
     assert any("short preparation" in line for line in b.teacher_feedback_lines), b.teacher_feedback_lines
     _check(b.vibrato_emergence_time_s - a.vibrato_emergence_time_s, 9.999, 10.001, "event times stay on the input time base")
     _check(b.stable_mean_extent_cents - a.stable_mean_extent_cents, -1e-6, 1e-6, "result independent of the time origin")
+
+
+# ---------------------------------------------------------------------------
+# Second round: periodic non-sinusoidal vibrato and tracker dropouts
+# ---------------------------------------------------------------------------
+
+def test_periodic_second_harmonic_is_not_interrupted():
+    # Grid case h2_40: 5.5 Hz, modulator sin(phi) + 0.4 sin(2 phi + pi/2) (dip at the crest), perfectly
+    # periodic.  Praat drops 35-40 ms of frames on some steep flanks.  First 2.2.0 version: voiced
+    # segments shorter than 0.35 s were not analysed -> InterruptionCount 2, Fragmentation 62.3,
+    # Stability 79.7, slip continuity 83.1, label fragmented_or_transition_rich_vibrato.
+    t = _grid(4.0, 0.005)
+    ph = 2 * np.pi * 5.5 * t
+    for h2 in (0.1, 0.2, 0.4, 0.6):
+        cents = 50.0 * (np.sin(ph) + h2 * np.sin(2 * ph + np.pi / 2))
+        keep = np.ones(t.size, dtype=bool)
+        if h2 >= 0.4:
+            for start in (0.31, 0.86, 1.22, 1.40, 1.77, 1.95, 2.31, 2.86, 3.77):   # dropouts seen with Praat
+                keep[(t > start) & (t < start + 0.035)] = False
+        r = vd.analyze_vibrato_dynamics(t[keep], _hz(cents)[keep])
+        assert r.interruption_count == 0 and r.fragmentation_index == 0.0, (h2, r.interruption_count, r.fragmentation_index)
+        _check(r.vibrato_present_share, 1.0, 1.0, f"vibrato present share, h2 = {h2}")
+        assert r.phase_slip_count == 0, (h2, r.phase_slip_count)
+        _check(r.phase_slip_continuity_index, 99.0, 100.0, f"slip continuity, h2 = {h2}")
+        _check(r.stability_index, 90.0, 100.0, f"stability, h2 = {h2}")
+        assert r.dynamic_label == "stable_dynamic_vibrato", (h2, r.dynamic_label)
+        _check(r.stable_mean_rate_hz, 5.48, 5.52, f"rate, h2 = {h2}")
+        # Core rate from whole-cycle averages (median of the instantaneous rate gave 6.2 Hz at h2 = 0.4).
+        _check(r.core_rate_hz, 5.4, 5.6, f"core rate, h2 = {h2}")
+        assert not np.any(np.isnan(r.pitch_uniform_hz)), "dropouts of 35 ms must be interpolated"
+    # A gap longer than 0.08 s is still an interruption.
+    cents = 50.0 * np.sin(ph)
+    keep = (t < 1.90) | (t > 2.02)
+    r = vd.analyze_vibrato_dynamics(t[keep], _hz(cents)[keep])
+    assert np.any(np.isnan(r.pitch_uniform_hz)) and r.interruption_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -521,6 +556,7 @@ def main():
         test_d15_envelope_and_half_peak_to_peak_extent,
         test_d16_frame_hop_compensation,
         test_d17_feedback_uses_time_from_roi_start,
+        test_periodic_second_harmonic_is_not_interrupted,
         test_rfc_central_difference_bias,
         test_edge_trimming_and_track_accuracy,
         test_centred_period_average,

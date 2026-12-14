@@ -26,6 +26,11 @@ application and from 2.1.x (the keys keep the name ``CoreFM_Web099``):
   half-extent of 10 cents gives "no vibrato detected";
 * local perturbation is taken between consecutive cycles of the same anchor
   (peak to peak, trough to trough), which do not overlap;
+* the CVs of rate and half-extent (dynamic stability, nonlinear regularity,
+  rolling windows) and the stable core are taken about a slow trend (a
+  straight line fitted locally over five periods), so a rate drift or an
+  extent ramp is not counted as cycle-to-cycle variability; it still shows
+  in the window-to-window change of rolling consistency;
 * every component needs all of its terms and the index needs all four
   components: a missing one gives NaN and a note, never a reweighted sum;
 * sample entropy without a single match is NaN.
@@ -82,6 +87,13 @@ MIN_VIBRATO_HALF_EXTENT_CENTS = 10.0
 # measurement band, so that a phase slip is not smoothed over a whole cycle).
 PHASE_BAND_HZ = (2.5, 12.0)
 PHASE_SLIP_FRACTION_CAP = 0.20
+# Unvoiced or rejected frames inside a region are bridged by a straight line
+# for the phase component when the gap is no longer than this (the limit of
+# the desktop dynamics layer); a longer gap splits the region.
+MAX_BRIDGED_GAP_S = 0.03
+# Cycle-to-cycle variability is measured about a slow trend: a straight line
+# fitted locally over this many vibrato periods.
+TREND_WINDOW_CYCLES = 5.0
 PHASE_SLIP_MIN_CYCLES = 0.15
 PHASE_SLIP_WINDOW_CYCLES = 0.5
 PHASE_SLIP_LOCALISATION_RATIO = 1.5
@@ -259,6 +271,19 @@ def region_vibrato_component(cents, fs, low=3.0, high=9.0) -> np.ndarray:
     return moving_average_nan(bandpass_vibrato_contour(_remove_line(cents), fs, low, high), 3)
 
 
+def _bridge_short_gaps(x, max_gap_samples: int) -> np.ndarray:
+    """Linear interpolation over interior NaN runs of at most max_gap_samples."""
+    x = np.asarray(x, dtype=float).copy()
+    ok = np.isfinite(x)
+    if ok.sum() < 2:
+        return x
+    filled = _interpolate_nans(x)
+    for a, b in _true_runs(~ok):
+        if a > 0 and b < x.size - 1 and (b - a + 1) <= max_gap_samples:
+            x[a:b + 1] = filled[a:b + 1]
+    return x
+
+
 def _trim_edges(x, n_trim: int) -> np.ndarray:
     """NaN in the first and last n_trim samples of the finite span of x."""
     x = np.asarray(x, dtype=float).copy()
@@ -285,23 +310,111 @@ def _true_runs(mask) -> List[Tuple[int, int]]:
     return runs
 
 
+def cycle_groups(cycles: Sequence[Dict]) -> np.ndarray:
+    """Number of the uninterrupted stretch each cycle belongs to (2.2.0).
+
+    Complete-cycle windows follow each other every half period.  Where the
+    centres of two neighbours are more than 1.5 periods apart the vibrato
+    was interrupted (straight tone, unvoiced gap, rejected cycles) and a new
+    stretch starts.
+    """
+    t = np.array([c.get("center_time_s", np.nan) for c in cycles], dtype=float)
+    groups = np.zeros(t.size, dtype=int)
+    rate = _median([c["rate_hz"] for c in cycles])
+    if t.size < 2 or not (np.isfinite(rate) and rate > 0):
+        return groups
+    with np.errstate(invalid="ignore"):
+        breaks = np.diff(t) > 1.5 / rate
+    groups[1:] = np.cumsum(breaks.astype(int))
+    return groups
+
+
+def cycle_trend(cycles: Sequence[Dict], key: str, window_cycles: float = TREND_WINDOW_CYCLES) -> np.ndarray:
+    """Slow trend of a cycle series (2.2.0).
+
+    For each cycle, the value at its centre of the straight line fitted to
+    the cycles whose centres lie within half of ``window_cycles`` periods
+    (periods of the median rate).  With fewer than three such cycles the
+    trend is their mean.  A linear drift or ramp is reproduced exactly.  The
+    fit never crosses an interruption of the vibrato (cycle_groups).
+    """
+    t = np.array([c.get("center_time_s", np.nan) for c in cycles], dtype=float)
+    v = np.array([c[key] for c in cycles], dtype=float)
+    trend = np.full(v.size, np.nan)
+    ok = np.isfinite(t) & np.isfinite(v)
+    rate = _median([c["rate_hz"] for c in cycles])
+    if ok.sum() == 0 or not (np.isfinite(rate) and rate > 0):
+        return trend
+    half = 0.5 * float(window_cycles) / rate
+    groups = cycle_groups(cycles)
+    for i in np.flatnonzero(ok):
+        near = ok & (groups == groups[i]) & (np.abs(t - t[i]) <= half + 1e-9)
+        if near.sum() >= 3 and np.ptp(t[near]) > 0:
+            slope, intercept = np.polyfit(t[near] - t[i], v[near], 1)
+            trend[i] = intercept
+        else:
+            trend[i] = float(np.mean(v[near]))
+    return trend
+
+
+def detrended_cv_percent(values, trend) -> float:
+    """SD of values about their trend, in percent of the mean value."""
+    values = np.asarray(values, dtype=float)
+    trend = np.asarray(trend, dtype=float)
+    ok = np.isfinite(values) & np.isfinite(trend)
+    if ok.sum() < 2:
+        return np.nan
+    m = float(np.mean(values[ok]))
+    if abs(m) < 1e-12:
+        return np.nan
+    return float(100.0 * np.std((values - trend)[ok], ddof=1) / abs(m))
+
+
 def stable_cycle_subset(cycles: Sequence[Dict]) -> Dict:
+    """Stable core of the cycles and fragmentation.
+
+    2.2.0: a cycle is stable when its rate and half-extent stay within the
+    tolerances of the local slow trend (cycle_trend), not of the median of
+    the whole region, so a drift or ramp does not put its ends outside the
+    core.  A stable run ends where the vibrato is interrupted
+    (cycle_groups), so an interrupted vibrato has several runs and a
+    fragmentation above zero.
+    """
     rate = np.array([c["rate_hz"] for c in cycles], dtype=float)
     ext = np.array([c["half_extent_cents"] for c in cycles], dtype=float)
     valid = np.isfinite(rate) & np.isfinite(ext)
     if valid.sum() < 4:
         return {"stable_idx": list(np.flatnonzero(valid)), "fragmentation": np.nan}
     core_r, core_e = np.median(rate[valid]), np.median(ext[valid])
-    tol_r, tol_e = max(0.20, 0.15 * core_r), max(3.0, 0.25 * core_e)
-    cand = list(valid & (np.abs(rate - core_r) <= tol_r) & (np.abs(ext - core_e) <= tol_e))
+    trend_r, trend_e = cycle_trend(cycles, "rate_hz"), cycle_trend(cycles, "half_extent_cents")
+    trend_r = np.where(np.isfinite(trend_r), trend_r, core_r)
+    trend_e = np.where(np.isfinite(trend_e), trend_e, core_e)
+    tol_r = np.maximum(0.20, 0.15 * np.abs(trend_r))
+    tol_e = np.maximum(3.0, 0.25 * np.abs(trend_e))
+    with np.errstate(invalid="ignore"):
+        cand = list(valid & (np.abs(rate - trend_r) <= tol_r) & (np.abs(ext - trend_e) <= tol_e))
     for i in range(1, len(cand) - 1):
         if not cand[i] and cand[i - 1] and cand[i + 1]:
             cand[i] = True
-    for a, b in _true_runs(cand):
+    groups = cycle_groups(cycles)
+
+    def runs_of(mask):
+        """Runs of True that do not cross an interruption."""
+        out = []
+        for a, b in _true_runs(mask):
+            start = a
+            for i in range(a + 1, b + 1):
+                if groups[i] != groups[i - 1]:
+                    out.append((start, i - 1))
+                    start = i
+            out.append((start, b))
+        return out
+
+    for a, b in runs_of(cand):
         if b - a + 1 < 3:
             for i in range(a, b + 1):
                 cand[i] = False
-    runs = _true_runs(cand)
+    runs = runs_of(cand)
     chosen, best = None, -np.inf
     for a, b in runs:
         score = (b - a + 1) * 2.0 + inverse_score(cv_percent(rate[a:b + 1]), 20) * 0.25 \
@@ -316,7 +429,7 @@ def stable_cycle_subset(cycles: Sequence[Dict]) -> Dict:
         mask = list(cand)
     if sum(mask) < 4:
         mask = list(valid)
-    sel_runs = _true_runs(mask)
+    sel_runs = runs_of(mask)
     sel = sel_runs[0] if sel_runs else None
     unstable = 1.0 - sum(mask) / len(mask)
     has_before = bool(sel and sel[0] > 0)
@@ -539,13 +652,17 @@ def rolling_consistency(cycles) -> float:
     2.2.0: the change of the window mean is taken against the window 0.10 s
     earlier, computed for every window; a window is used only when it and
     the earlier one hold at least three cycles, so all four terms are always
-    present (the first window used to be scored on its CVs alone).
+    present (the first window used to be scored on its CVs alone).  The CV
+    of a window is the SD about the slow trend (cycle_trend) divided by the
+    window mean; a drift or ramp shows in the change of the window mean.
     """
     if len(cycles) < 5:
         return np.nan
     centers = np.array([c["center_time_s"] for c in cycles], dtype=float)
     rates = np.array([c["rate_hz"] for c in cycles], dtype=float)
     exts = np.array([c["half_extent_cents"] for c in cycles], dtype=float)
+    rate_res = rates - cycle_trend(cycles, "rate_hz")
+    ext_res = exts - cycle_trend(cycles, "half_extent_cents")
     vc = _finite(centers)
     if vc.size < 5:
         return np.nan
@@ -563,10 +680,15 @@ def rolling_consistency(cycles) -> float:
 
     def stats(center):
         ind = np.flatnonzero((centers >= center - 0.5 * W) & (centers <= center + 0.5 * W))
-        ok = ind[np.isfinite(rates[ind]) & np.isfinite(exts[ind])]
+        ok = ind[np.isfinite(rates[ind]) & np.isfinite(exts[ind])
+                 & np.isfinite(rate_res[ind]) & np.isfinite(ext_res[ind])]
         if ok.size < 3:
             return None
-        return _mean(rates[ok]), cv_percent(rates[ok]), _mean(exts[ok]), cv_percent(exts[ok])
+        mr, me = _mean(rates[ok]), _mean(exts[ok])
+        if abs(mr) < 1e-12 or abs(me) < 1e-12:
+            return None
+        return (mr, 100.0 * float(np.std(rate_res[ok], ddof=1)) / abs(mr),
+                me, 100.0 * float(np.std(ext_res[ok], ddof=1)) / abs(me))
 
     inst = []
     for c in wins:
@@ -625,12 +747,19 @@ def score_region(cycles: Sequence[Dict], times, cents, fs: float, a: float, b: f
     rate = _median([c["rate_hz"] for c in cycles])
     period = max(1, int(round(fs / rate)))
     component = _trim_edges(full_component, period)
-    phase_component = _trim_edges(region_vibrato_component(raw, fs, *PHASE_BAND_HZ), period)
+    # 2.2.0: short gaps (frames removed by the outlier filter, brief
+    # devoicing) are bridged; otherwise a gap in every cycle leaves no
+    # segment long enough for the analytic signal.
+    max_gap = max(int(round(MAX_BRIDGED_GAP_S * fs)), 3)
+    phase_component = _trim_edges(
+        region_vibrato_component(_bridge_short_gaps(raw, max_gap), fs, *PHASE_BAND_HZ), period)
 
     st = stable_cycle_subset(cycles)
     stable = [cycles[i] for i in st["stable_idx"]] if len(st["stable_idx"]) >= 4 else list(cycles)
-    cvr = cv_percent([c["rate_hz"] for c in stable])
-    cve = cv_percent([c["half_extent_cents"] for c in stable])
+    # CVs about the slow trend of the stable cycles (2.2.0).
+    cvr = detrended_cv_percent([c["rate_hz"] for c in stable], cycle_trend(stable, "rate_hz"))
+    cve = detrended_cv_percent([c["half_extent_cents"] for c in stable],
+                               cycle_trend(stable, "half_extent_cents"))
     frag = st["fragmentation"]
     dyn = strict_weighted_mean([inverse_score(cvr, 20), inverse_score(cve, 35), inverse_score(frag, 100)],
                                [0.40, 0.35, 0.25])

@@ -150,8 +150,12 @@ VIBRATO_DYNAMICS_DEFAULTS: Dict[str, float | str | bool] = {
     # VibratoScope 2.2.0 corrections (False reproduces the 2.1.x results)
     # ------------------------------------------------------------------
     "dynamics_2_2_corrections": True,
-    # Unvoiced gaps longer than max(this, 2.5 frame hops) are not bridged.
-    "max_bridged_gap_s": 0.03,
+    # Gaps between pitch frames longer than max(this, 2.5 frame hops) are
+    # not bridged.  The value equals merge_short_gaps_s: a stretch without
+    # vibrato must exceed 0.08 s to count as an interruption, so a tracker
+    # dropout of a few frames (for example on the steep flank of a
+    # non-sinusoidal vibrato) must not cut the contour either.
+    "max_bridged_gap_s": 0.08,
     # Voiced segments shorter than this are not analysed (about two cycles).
     "min_segment_s": 0.35,
     # Linear-prediction extension of each segment before filtering and
@@ -170,6 +174,11 @@ VIBRATO_DYNAMICS_DEFAULTS: Dict[str, float | str | bool] = {
     # phase_slip_window_cycles of a period, that counts as a slip.
     "phase_slip_window_cycles": 0.5,
     "phase_slip_min_cycles": 0.15,
+    # A slip must also stand out from the excerpt's own within-cycle and
+    # cycle-to-cycle rate variation (waveform shape, period jitter): the
+    # threshold is at least this factor times the 90th percentile of the
+    # absolute phase excess of the excerpt.
+    "phase_slip_ripple_factor": 1.5,
     # A slip is brief: its short-window rate deviation must be at least this
     # many times the one-period deviation at the same instant (0 = off).
     "phase_slip_localisation_ratio": 1.5,
@@ -1940,18 +1949,43 @@ def _odd_window(n: int) -> int:
     return n + 1 if n % 2 == 0 else n
 
 
-def _core_rate_from_raw(rate_raw: np.ndarray, envelope_raw: np.ndarray, low: float, high: float) -> float:
-    """Core vibrato rate: median instantaneous rate where the envelope is
-    at least half of its 90th percentile and the rate lies in the band."""
+def _core_rate_from_raw(rate_raw: np.ndarray, envelope_raw: np.ndarray, low: float, high: float,
+                        fs: float = 100.0) -> float:
+    """Core vibrato rate of the excerpt.
+
+    For a non-sinusoidal vibrato the instantaneous rate and the envelope
+    both oscillate within every cycle, and the rate is high exactly where
+    the envelope is high, so a median of the instantaneous rate over the
+    "strong" samples is biased (6.2 Hz for a 5.5 Hz vibrato with a 40 %
+    second harmonic).  The estimate is therefore made on quantities
+    averaged over whole cycles:
+    1. the strong part of the excerpt is where the envelope, averaged over
+       0.36 s, is at least half of its 90th percentile;
+    2. a first rate is the mean phase advance per second there (the mean of
+       the instantaneous rate), which does not depend on the waveform;
+    3. the core rate is the median, over the strong part, of the
+       instantaneous rate averaged over one period of that first rate.
+    """
     r = np.asarray(rate_raw, dtype=float)
     e = np.asarray(envelope_raw, dtype=float)
-    inband = np.isfinite(r) & np.isfinite(e) & (r >= low) & (r <= high)
-    if np.sum(inband) < 5:
+    finite = np.isfinite(r) & np.isfinite(e)
+    if np.sum(finite) < 5:
         return np.nan
-    strong = inband & (e >= 0.5 * float(np.percentile(e[inband], 90.0)))
+    e_smooth = _nan_moving_average(e, _odd_window(max(3, int(round(0.36 * fs)))))
+    ok = finite & np.isfinite(e_smooth)
+    if np.sum(ok) < 5:
+        return np.nan
+    strong = ok & (e_smooth >= 0.5 * float(np.percentile(e_smooth[ok], 90.0)))
     if np.sum(strong) < 5:
-        strong = inband
-    return float(np.median(r[strong]))
+        strong = ok
+    first = float(np.mean(np.clip(r[strong], 0.0, 2.0 * high)))
+    if not (np.isfinite(first) and low <= first <= high):
+        return np.nan
+    r_cycle = _nan_moving_average(r, _odd_window(max(3, int(round(fs / first)))))
+    sel = strong & np.isfinite(r_cycle) & (r_cycle >= low) & (r_cycle <= high)
+    if np.sum(sel) < 5:
+        return first
+    return float(np.median(r_cycle[sel]))
 
 
 def _extract_core_tracks_2_2(
@@ -1962,8 +1996,9 @@ def _extract_core_tracks_2_2(
     """VibratoScope 2.2.0 signal chain.
 
     Differences from 2.1.x:
-    - unvoiced gaps longer than max(max_bridged_gap_s, 2.5 frame hops) stay
-      NaN and every voiced segment is analysed on its own;
+    - gaps between pitch frames longer than max(max_bridged_gap_s, 2.5
+      frame hops) stay NaN and every voiced segment is analysed on its own
+      (shorter tracker dropouts are interpolated);
     - every segment is extended by linear prediction before filtering and
       before the Hilbert transform, then cropped;
     - the known filter gain is compensated at one rate, the core vibrato
@@ -1989,7 +2024,7 @@ def _extract_core_tracks_2_2(
     t_uniform, f0_uniform = _resample_to_uniform_time(
         times[voiced], pitch_hz[voiced], new_sr=fs,
         method=str(opts["resample_method"]),
-        max_gap_s=float(opts.get("max_bridged_gap_s", 0.03)),
+        max_gap_s=float(opts.get("max_bridged_gap_s", 0.08)),
     )
     if t_uniform is None or f0_uniform is None:
         raise ValueError("Could not build a uniform pitch contour for dynamics analysis.")
@@ -2041,7 +2076,7 @@ def _extract_core_tracks_2_2(
         segments.append((s, e, crop, env_ext, rate_ext, rfc_ext, comp_ext.size))
 
     # One rate for the whole excerpt: gain compensation and period smoothing.
-    core_rate = _core_rate_from_raw(rate_raw, envelope_raw, low, high)
+    core_rate = _core_rate_from_raw(rate_raw, envelope_raw, low, high, fs)
     period_samples = int(round(fs / core_rate)) if np.isfinite(core_rate) and core_rate > 0 else 0
 
     extent_gain = 1.0
@@ -4111,10 +4146,14 @@ def analyze_vibrato_dynamics(
 
     # Phase slips (2.2.0).  The statistic is the phase advance over a short
     # window (phase_slip_window_cycles of a period) compared with the advance
-    # expected from the running-median rate over five periods.  A slip of
-    # phi cycles inside the window changes it by phi; cycle-to-cycle period
-    # jitter of relative size eps changes it by only eps x window.  A slip
-    # is flagged when the excess reaches phase_slip_min_cycles.
+    # expected from the running-median rate over five periods, in cycles.
+    # A slip of phi cycles inside the window changes it by phi;
+    # cycle-to-cycle period jitter of relative size eps changes it by only
+    # eps x window; a periodic non-sinusoidal waveform makes it oscillate
+    # within every cycle.  A slip is an event that stands out from both:
+    # the excess must reach phase_slip_min_cycles and
+    # phase_slip_ripple_factor times the 90th percentile of the absolute
+    # excess of the whole excerpt, and it must be brief (localisation).
     nan_slips = {"phase_continuity_index": np.nan, "phase_slip_continuity_index": np.nan,
                  "phase_slip_count": 0, "phase_slip_rate_per_s": np.nan, "phase_slip_fraction": np.nan}
     phase_continuity_metrics = dict(nan_slips)
@@ -4125,29 +4164,39 @@ def analyze_vibrato_dynamics(
         short_rate = _nan_moving_average(raw_rate, short_window)
         period_rate = _nan_moving_average(raw_rate, _odd_window(period_samples))
         slip_reference_rate = _rolling_nanmedian(period_rate, _odd_window(5 * period_samples))
-        # Only where vibrato is present and the track is trusted.
-        untrusted = ~np.isfinite(rate)
-        short_rate = short_rate.copy()
-        # Localisation: a slip is a brief event, so the short-window
-        # deviation must exceed the one-period deviation at the same
-        # instant by phase_slip_localisation_ratio (a slip gives a ratio of
-        # about 1 / window_cycles, a cycle of different period gives 1).
+        trusted = np.isfinite(rate) & np.isfinite(short_rate) & np.isfinite(slip_reference_rate) \
+            & (slip_reference_rate > 0)
+        # The phase of a weak vibrato (fade-in, fade-out, edge of an
+        # interruption) is not reliable enough to call a slip.
+        if np.isfinite(core_extent):
+            trusted &= np.isfinite(extent) & (extent >= 0.5 * core_extent)
+        # Phase excess in cycles within the short window.
+        excess = np.full(n, np.nan, dtype=float)
+        excess[trusted] = (short_rate[trusted] - slip_reference_rate[trusted]) * (short_window / fs)
+        threshold_cycles = float(opts.get("phase_slip_min_cycles", 0.15))
+        if np.sum(trusted) >= 5:
+            ripple = float(np.percentile(np.abs(excess[trusted]), 90.0))
+            threshold_cycles = max(threshold_cycles, float(opts.get("phase_slip_ripple_factor", 1.5)) * ripple)
+        is_slip = trusted & (np.abs(excess) >= threshold_cycles)
+        # Localisation: the short-window deviation must exceed the one-period
+        # deviation at the same instant by phase_slip_localisation_ratio (a
+        # slip gives about 1 / window_cycles, a cycle of different period 1).
         ratio = float(opts.get("phase_slip_localisation_ratio", 1.5))
         if ratio > 0:
-            diffuse = np.abs(short_rate - slip_reference_rate) < ratio * np.abs(period_rate - slip_reference_rate)
-            short_rate[diffuse] = slip_reference_rate[diffuse]
-        short_rate[untrusted] = np.nan
-        effective_cycles = short_window / float(period_samples)
+            is_slip &= np.abs(short_rate - slip_reference_rate) >= ratio * np.abs(period_rate - slip_reference_rate)
+        # Deviations that are not slips do not lower the slip-continuity index.
+        slip_rate = np.where(is_slip, short_rate, slip_reference_rate)
+        slip_rate[~trusted] = np.nan
         phase_continuity_metrics = _compute_phase_continuity_metrics(
             phase_unwrapped_rad=dyn["vibrato_phase_rad"],
-            instantaneous_rate_raw_hz=short_rate,
+            instantaneous_rate_raw_hz=slip_rate,
             dynamic_rate_hz=slip_reference_rate,
             modulation_energy=energy,
             times_uniform=t,
             fs=fs,
             active_energy_threshold=float(opts["phase_active_energy_threshold"]),
             slip_abs_hz=0.0,
-            slip_relative_deviation=float(opts.get("phase_slip_min_cycles", 0.15)) / effective_cycles,
+            slip_relative_deviation=1e-9,
         )
 
     phase_slip_continuity = float(phase_continuity_metrics.get("phase_slip_continuity_index", np.nan))

@@ -848,7 +848,7 @@ def _panel_radar(ax, dyn, reg, integrated=None):
 
         values = [
             float(np.clip(det, 0, 1)) if np.isfinite(det) else np.nan,
-            float(np.clip(L / 4.0, 0, 1)) if np.isfinite(L) else np.nan,
+            float(np.clip(L / 3.0, 0, 1)) if np.isfinite(L) else np.nan,
             _norm_inv(sampen, 2.0),
             _norm_inv(jitter, 20.0),
             _norm_inv(shimmer, 50.0),

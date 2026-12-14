@@ -296,6 +296,11 @@ class IntegratedRegularityResult:
     # CVs over all samples with vibrato, used by the 2.2 dynamic stability.
     dynamic_stability_cv_rate_percent: float = np.nan
     dynamic_stability_cv_extent_percent: float = np.nan
+    # CVs of the raw tracks and range of their slow trends (percent of the mean).
+    total_cv_rate_percent: float = np.nan
+    total_cv_extent_percent: float = np.nan
+    rate_trend_range_percent: float = np.nan
+    extent_trend_range_percent: float = np.nan
     am_component_sd_db: float = np.nan
     am_measurable: bool = False
     regions_total: int = 1
@@ -1712,6 +1717,9 @@ INTEGRATED_2_2_DEFAULTS: Dict[str, float | str | bool] = {
     "am_min_sd_db": 0.10,
     # Fewest samples with vibrato needed for the whole-excerpt CVs.
     "min_present_samples": 20,
+    # Variability is measured about a slow trend: a local straight line over
+    # this many vibrato periods (see slow_trend).
+    "trend_window_cycles": 5.0,
 }
 
 DUPLICATE_KEYS_NOTE = (
@@ -1738,6 +1746,56 @@ def label_core_fm(index: float, vibrato_detected: bool = True) -> str:
     return "low_regularity"
 
 
+def slow_trend(times: np.ndarray, values: np.ndarray, window_s: float) -> np.ndarray:
+    """
+    Slow trend of a track: a straight line fitted locally over ``window_s``
+    (Savitzky-Golay of order 1, ends fitted by the line of the last window).
+
+    Each run of finite samples is treated on its own.  A run shorter than
+    the window gets one straight line.  A linear ramp is reproduced exactly,
+    so the residual ``values - trend`` holds the variation that is faster
+    than the window, which is the cycle-to-cycle part.
+    """
+    from scipy.signal import savgol_filter
+
+    t = _as_float_array(times)
+    x = _as_float_array(values)
+    n = min(t.size, x.size)
+    trend = np.full(n, np.nan, dtype=float)
+    if n < 2:
+        return trend
+    dt = float(np.nanmedian(np.diff(t[:n])))
+    if not np.isfinite(dt) or dt <= 0:
+        return trend
+    window = int(round(float(window_s) / dt))
+    window = max(5, window + 1 - window % 2)
+    finite = np.isfinite(x[:n])
+    start = None
+    for i in range(n + 1):
+        inside = i < n and finite[i]
+        if inside and start is None:
+            start = i
+        elif not inside and start is not None:
+            seg = x[start:i]
+            if seg.size >= window:
+                trend[start:i] = savgol_filter(seg, window, 1, mode="interp")
+            elif seg.size >= 3:
+                idx = np.arange(seg.size, dtype=float)
+                trend[start:i] = np.polyval(np.polyfit(idx, seg, 1), idx)
+            else:
+                trend[start:i] = float(np.mean(seg))
+            start = None
+    return trend
+
+
+def _trend_range_percent(trend: np.ndarray) -> float:
+    """Range of the slow trend (95th - 5th percentile) in percent of its mean."""
+    v = trend[np.isfinite(trend)]
+    if v.size < 3 or abs(float(np.mean(v))) < 1e-12:
+        return np.nan
+    return float(100.0 * (np.percentile(v, 95) - np.percentile(v, 5)) / abs(float(np.mean(v))))
+
+
 def compute_rolling_consistency_2_2(
     times: np.ndarray,
     dynamic_rate_hz: np.ndarray,
@@ -1754,9 +1812,17 @@ def compute_rolling_consistency_2_2(
     extent_delta_weight: float = 0.15,
     rate_cv_cap_percent: float = 20.0,
     extent_cv_cap_percent: float = 35.0,
+    rate_trend_hz: Optional[np.ndarray] = None,
+    extent_trend_cents: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray | float]:
     """
     Rolling rate/extent consistency, 2.2.0.
+
+    With ``rate_trend_hz`` / ``extent_trend_cents`` (see slow_trend) the CV
+    of a window is the SD of the track about that trend divided by the
+    window mean, so a slow ramp is not counted as variability inside the
+    window; the change of the window mean (the two delta terms) is always
+    taken on the track itself and is where a ramp or drift shows.
 
     Differences from compute_rolling_rate_extent_instability:
     - the tracks are expected to be NaN where they are not trustworthy
@@ -1799,11 +1865,33 @@ def compute_rolling_consistency_2_2(
     n_nominal = int(round(window_s / dt)) + 1
     n_min = max(3, int(np.ceil(float(min_valid_fraction) * n_nominal)))
 
+    def residual_of(track: np.ndarray, trend: Optional[np.ndarray]) -> Optional[np.ndarray]:
+        if trend is None:
+            return None
+        trend = _as_float_array(trend)
+        if trend.size < n:
+            return None
+        return track - trend[:n]
+
+    rate_residual = residual_of(rate, rate_trend_hz)
+    extent_residual = residual_of(extent, extent_trend_cents)
+
+    def window_cv(track: np.ndarray, residual: Optional[np.ndarray], mask: np.ndarray) -> float:
+        if residual is None:
+            return _cv_percent(track[mask])
+        r = residual[mask]
+        r = r[np.isfinite(r)]
+        mean_val = _safe_mean(track[mask])
+        if r.size < 2 or not np.isfinite(mean_val) or abs(mean_val) <= 1e-12:
+            return np.nan
+        return float(np.std(r, ddof=1) / abs(mean_val) * 100.0)
+
     def window_stats(center: float) -> Tuple[float, float, float, float]:
         mask = ok & (t >= center - 0.5 * window_s - 1e-9) & (t <= center + 0.5 * window_s + 1e-9)
         if np.sum(mask) < n_min:
             return np.nan, np.nan, np.nan, np.nan
-        return _safe_mean(rate[mask]), _cv_percent(rate[mask]), _safe_mean(extent[mask]), _cv_percent(extent[mask])
+        return (_safe_mean(rate[mask]), window_cv(rate, rate_residual, mask),
+                _safe_mean(extent[mask]), window_cv(extent, extent_residual, mask))
 
     stats = np.array([window_stats(float(c)) for c in centers], dtype=float)
     lagged = np.array([window_stats(float(c) - delta_lag_s) for c in centers], dtype=float)
@@ -1847,6 +1935,8 @@ def compute_dynamic_stability_2_2(
     dynamic_extent_cents: np.ndarray,
     fragmentation_index: float,
     min_present_samples: int = 20,
+    times: Optional[np.ndarray] = None,
+    trend_window_cycles: float = 5.0,
 ) -> Dict[str, float]:
     """
     Dynamic stability component, 2.2.0.
@@ -1857,17 +1947,46 @@ def compute_dynamic_stability_2_2(
     longest stable run: a stable run is selected for being stable, so its CV
     falls again when the vibrato becomes irregular enough.  All three terms
     are required; a missing one gives NaN.
+
+    With ``times`` the CVs are measured about the slow trend of each track
+    (slow_trend over ``trend_window_cycles`` periods of the median rate): SD
+    of the residual divided by the mean.  A rate drift, an extent ramp, an
+    onset or a release then do not count as cycle-to-cycle variability; they
+    are returned as trend ranges (95th - 5th percentile of the trend, in
+    percent of the mean) and the CVs of the raw tracks as ``total_cv_*``.
     """
     rate = _as_float_array(dynamic_rate_hz)
     extent = _as_float_array(dynamic_extent_cents)
     n = min(rate.size, extent.size)
     present = np.isfinite(rate[:n]) & np.isfinite(extent[:n])
     out = {"cv_rate_percent": np.nan, "cv_extent_percent": np.nan, "component": np.nan,
-           "present_samples": int(np.sum(present))}
+           "present_samples": int(np.sum(present)),
+           "total_cv_rate_percent": np.nan, "total_cv_extent_percent": np.nan,
+           "rate_trend_range_percent": np.nan, "extent_trend_range_percent": np.nan,
+           "rate_trend_hz": None, "extent_trend_cents": None}
     if np.sum(present) < int(min_present_samples):
         return out
     cvr = _cv_percent(rate[:n][present])
     cve = _cv_percent(extent[:n][present])
+    out["total_cv_rate_percent"] = cvr
+    out["total_cv_extent_percent"] = cve
+    if times is not None and _as_float_array(times).size >= n:
+        median_rate = float(np.median(rate[:n][present]))
+        if np.isfinite(median_rate) and median_rate > 0:
+            window_s = float(trend_window_cycles) / median_rate
+            masked_rate = np.where(present, rate[:n], np.nan)
+            masked_extent = np.where(present, extent[:n], np.nan)
+            rate_trend = slow_trend(_as_float_array(times)[:n], masked_rate, window_s)
+            extent_trend = slow_trend(_as_float_array(times)[:n], masked_extent, window_s)
+            mean_rate = float(np.mean(rate[:n][present]))
+            mean_extent = float(np.mean(extent[:n][present]))
+            if abs(mean_rate) > 1e-12 and abs(mean_extent) > 1e-12:
+                cvr = float(100.0 * np.std((masked_rate - rate_trend)[present], ddof=1) / abs(mean_rate))
+                cve = float(100.0 * np.std((masked_extent - extent_trend)[present], ddof=1) / abs(mean_extent))
+            out["rate_trend_hz"] = rate_trend
+            out["extent_trend_cents"] = extent_trend
+            out["rate_trend_range_percent"] = _trend_range_percent(rate_trend)
+            out["extent_trend_range_percent"] = _trend_range_percent(extent_trend)
     out["cv_rate_percent"] = cvr
     out["cv_extent_percent"] = cve
     frag = _finite_or_nan(fragmentation_index)
@@ -2032,11 +2151,19 @@ def _analyze_integrated_2_2(
     rolling = _empty_rolling_result(empty)
     excursion_ts = {"centers_s": empty, "upper_mean_cents": empty, "lower_mean_cents": empty,
                     "asymmetry_percent": empty}
-    dyn_stab = {"cv_rate_percent": np.nan, "cv_extent_percent": np.nan, "component": np.nan, "present_samples": 0}
+    dyn_stab = {"cv_rate_percent": np.nan, "cv_extent_percent": np.nan, "component": np.nan, "present_samples": 0,
+                "total_cv_rate_percent": np.nan, "total_cv_extent_percent": np.nan,
+                "rate_trend_range_percent": np.nan, "extent_trend_range_percent": np.nan}
     nonlinear_index = _get_float(regularity_result, "regularity_index") if regularity_result is not None else np.nan
     components = {key: np.nan for key in CORE_FM_WEIGHTS}
 
     if vibrato_detected:
+        # Dynamic stability first: it gives the slow trends about which the
+        # rolling CVs are measured as well.
+        dyn_stab = compute_dynamic_stability_2_2(
+            rate, extent, fragmentation_index, min_present_samples=int(float(opts["min_present_samples"])),
+            times=t, trend_window_cycles=float(opts["trend_window_cycles"]),
+        )
         rolling = compute_rolling_consistency_2_2(
             times=t, dynamic_rate_hz=rate, dynamic_extent_cents=extent,
             window_s=float(opts["rolling_window_s"]), step_s=float(opts["rolling_step_s"]),
@@ -2050,15 +2177,14 @@ def _analyze_integrated_2_2(
             extent_delta_weight=float(opts["rolling_extent_delta_weight"]),
             rate_cv_cap_percent=float(opts["rate_cv_cap_percent"]),
             extent_cv_cap_percent=float(opts["extent_cv_cap_percent"]),
+            rate_trend_hz=dyn_stab.get("rate_trend_hz"),
+            extent_trend_cents=dyn_stab.get("extent_trend_cents"),
         )
         excursion_ts = compute_rolling_upper_lower_excursion(
             times=t, vibrato_component_cents=np.where(present, vibrato_component, np.nan),
             window_s=float(opts["excursion_window_s"]), step_s=float(opts["excursion_step_s"]),
             min_valid_fraction=float(opts["excursion_min_valid_fraction"]),
             require_both_extrema=True,
-        )
-        dyn_stab = compute_dynamic_stability_2_2(
-            rate, extent, fragmentation_index, min_present_samples=int(float(opts["min_present_samples"])),
         )
         components = {
             "dynamic_stability": dyn_stab["component"],
@@ -2092,8 +2218,11 @@ def _analyze_integrated_2_2(
             "(weights 0.3125, 0.125, 0.5625). It is a different index and is not comparable with Core FM."
         )
     notes.append(
-        "Dynamic stability uses the CV of rate and half-extent over all samples with vibrato "
-        "(Integrated_DynamicStabilityCVRate_% / CVExtent_%); onset and release ramps inside the selection count. "
+        "Dynamic stability and the rolling CVs measure rate and half-extent variability about a slow trend "
+        f"(local straight line over {float(opts['trend_window_cycles']):g} vibrato periods), over all samples with "
+        "vibrato (Integrated_DynamicStabilityCVRate_% / CVExtent_%). A drift, a ramp, an onset or a release is "
+        "reported as Integrated_RateTrendRange_% / Integrated_ExtentTrendRange_% and by the rolling drift slopes, "
+        "and enters the index only through the window-to-window change of rolling consistency. "
         "Integrated_StabilityIndex is the stable-region index of the dynamics layer and is a different number."
     )
     notes.append(
@@ -2218,6 +2347,10 @@ def _analyze_integrated_2_2(
         core_fm_note=core_note,
         dynamic_stability_cv_rate_percent=dyn_stab["cv_rate_percent"],
         dynamic_stability_cv_extent_percent=dyn_stab["cv_extent_percent"],
+        total_cv_rate_percent=dyn_stab["total_cv_rate_percent"],
+        total_cv_extent_percent=dyn_stab["total_cv_extent_percent"],
+        rate_trend_range_percent=dyn_stab["rate_trend_range_percent"],
+        extent_trend_range_percent=dyn_stab["extent_trend_range_percent"],
         am_component_sd_db=am_sd_db,
         am_measurable=am_measurable,
         regions_total=1,
@@ -2416,6 +2549,10 @@ def analyze_integrated_vibrato_regularity_regions(
         core_fm_note=core_note,
         dynamic_stability_cv_rate_percent=wmean("dynamic_stability_cv_rate_percent", scored or with_vibrato),
         dynamic_stability_cv_extent_percent=wmean("dynamic_stability_cv_extent_percent", scored or with_vibrato),
+        total_cv_rate_percent=wmean("total_cv_rate_percent", scored or with_vibrato),
+        total_cv_extent_percent=wmean("total_cv_extent_percent", scored or with_vibrato),
+        rate_trend_range_percent=wmean("rate_trend_range_percent", scored or with_vibrato),
+        extent_trend_range_percent=wmean("extent_trend_range_percent", scored or with_vibrato),
         am_component_sd_db=wmean("am_component_sd_db", with_vibrato),
         am_measurable=bool(am_parts),
         regions_total=len(parts),
@@ -2535,6 +2672,10 @@ def integrated_regularity_result_to_dict(result: IntegratedRegularityResult) -> 
         "Integrated_CoreFMNote": result.core_fm_note,
         "Integrated_DynamicStabilityCVRate_%": result.dynamic_stability_cv_rate_percent,
         "Integrated_DynamicStabilityCVExtent_%": result.dynamic_stability_cv_extent_percent,
+        "Integrated_TotalCVRate_%": result.total_cv_rate_percent,
+        "Integrated_TotalCVExtent_%": result.total_cv_extent_percent,
+        "Integrated_RateTrendRange_%": result.rate_trend_range_percent,
+        "Integrated_ExtentTrendRange_%": result.extent_trend_range_percent,
         "Integrated_AMComponentSD_dB": result.am_component_sd_db,
         "Integrated_AMMeasurable": bool(result.am_measurable),
         "Integrated_RegionsTotal": int(result.regions_total),
