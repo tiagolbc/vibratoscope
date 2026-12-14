@@ -132,6 +132,25 @@ def _add_gradient_background(ax, color_top="#ffffff", color_bottom="#f6f9fc"):
     )
 
 
+def _set_data_limits(ax, x, y, pad=0.15):
+    """
+    2.2.0: set the axis limits from the plotted data.  The gradient image
+    drawn by _add_gradient_background (extent 0..1) is included in the
+    autoscale limits, which forced both axes to start at 0 and squeezed the
+    data into a corner.
+    """
+    for vals, setter in ((x, ax.set_xlim), (y, ax.set_ylim)):
+        vals = np.asarray(vals, dtype=float)
+        vals = vals[np.isfinite(vals)]
+        if vals.size == 0:
+            continue
+        lo, hi = float(np.min(vals)), float(np.max(vals))
+        span = hi - lo
+        if span <= 0:
+            span = max(abs(hi) * 0.1, 1e-6)
+        setter(lo - pad * span, hi + pad * span)
+
+
 def _style_legend(leg):
     if leg is None:
         return
@@ -354,7 +373,8 @@ def _panel_rate_extent_scatter(ax, reg):
         zorder=2,
     )
 
-    leg = ax.legend(fontsize=7.4, loc="upper left")
+    _set_data_limits(ax, r, e)
+    leg = ax.legend(fontsize=7.4, loc="best")
     _style_legend(leg)
 
 
@@ -431,7 +451,8 @@ def _panel_trajectory_map(ax, dyn, integrated=None):
                     bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#dbe3ec", alpha=0.95),
                 )
 
-                leg = ax.legend(fontsize=7.4, loc="upper right")
+                _set_data_limits(ax, rv, ev)
+                leg = ax.legend(fontsize=7.4, loc="best")
                 _style_legend(leg)
                 return
 
@@ -500,7 +521,8 @@ def _panel_trajectory_map(ax, dyn, integrated=None):
     cbar.ax.tick_params(labelsize=7, colors="#475569")
     cbar.outline.set_edgecolor("#dbe3ec")
 
-    leg = ax.legend(fontsize=7.4, loc="upper right")
+    _set_data_limits(ax, rv, ev)
+    leg = ax.legend(fontsize=7.4, loc="best")
     _style_legend(leg)
 
 
@@ -662,9 +684,15 @@ def _panel_stability_decomposition(ax, dyn, reg, integrated=None):
             return 0.0
         return float(np.clip(1.0 - val / cap, 0.0, 1.0))
 
-    cr_term = _term(cv_rate, 20.0) * 40.0
-    ce_term = _term(cv_extent, 35.0) * 35.0
-    fr_term = _term(frag, 100.0) * 25.0
+    # 2.2.0: same rule as vibrato_dynamics._compute_stability_index: a
+    # missing term is left out and the remaining weights are renormalized, so
+    # the segments add up to the stability index printed beside the bar.
+    raw_terms = [(cv_rate, 20.0, 40.0), (cv_extent, 35.0, 35.0), (frag, 100.0, 25.0)]
+    used_weight = sum(w for v, _, w in raw_terms if np.isfinite(v))
+    scale = 100.0 / used_weight if used_weight > 0 else 0.0
+    cr_term, ce_term, fr_term = [
+        (_term(v, cap) * w * scale) if np.isfinite(v) else np.nan for v, cap, w in raw_terms
+    ]
 
     bar_y = 0.78
     ax.add_patch(FancyBboxPatch((0.18, bar_y - 0.05), 0.72, 0.09,
@@ -682,7 +710,7 @@ def _panel_stability_decomposition(ax, dyn, reg, integrated=None):
     values = [cr_term, ce_term, fr_term]
 
     for w, c, v in zip(widths, colors, values):
-        if w <= 0:
+        if not np.isfinite(w) or w <= 0:
             continue
         ax.add_patch(FancyBboxPatch((left, bar_y - 0.05), w, 0.09,
                                     boxstyle="round,pad=0.004,rounding_size=0.012",
@@ -820,7 +848,7 @@ def _panel_radar(ax, dyn, reg, integrated=None):
 
         values = [
             float(np.clip(det, 0, 1)) if np.isfinite(det) else np.nan,
-            float(np.clip(L / 15.0, 0, 1)) if np.isfinite(L) else np.nan,
+            float(np.clip(L / 4.0, 0, 1)) if np.isfinite(L) else np.nan,
             _norm_inv(sampen, 2.0),
             _norm_inv(jitter, 20.0),
             _norm_inv(shimmer, 50.0),
@@ -836,7 +864,11 @@ def _panel_radar(ax, dyn, reg, integrated=None):
     categories = [
         c if np.isfinite(v) else f"{c}\n(n/a)" for c, v in zip(categories, values)
     ]
-    values = [float(v) if np.isfinite(v) else 0.0 for v in values]
+    # 2.2.0: a missing component is not drawn at the centre (the position of
+    # the worst score); the outline is interrupted there, a cross marks the
+    # axis and the area is filled only when every component exists.
+    missing = [not np.isfinite(v) for v in values]
+    values = [float(v) if np.isfinite(v) else np.nan for v in values]
 
     N = len(categories)
     angles = np.linspace(0, 2 * np.pi, N, endpoint=False).tolist()
@@ -847,8 +879,14 @@ def _panel_radar(ax, dyn, reg, integrated=None):
     ax.set_theta_offset(np.pi / 2)
     ax.set_theta_direction(-1)
     ax.set_thetagrids(np.degrees(angles), categories, fontsize=7.0, color="#64748b")
-    ax.plot(angles_plot, values_plot, color="#4f6df5", linewidth=1.55, alpha=0.88)
-    ax.fill(angles_plot, values_plot, color="#4f6df5", alpha=0.12)
+    ax.plot(angles_plot, values_plot, color="#4f6df5", linewidth=1.55, alpha=0.88,
+            marker="o", markersize=3.0)
+    if not any(missing):
+        ax.fill(angles_plot, values_plot, color="#4f6df5", alpha=0.12)
+    for ang, miss in zip(angles, missing):
+        if miss:
+            ax.plot([ang], [1.0], marker="x", markersize=7, color="#94a3b8",
+                    linestyle="none", clip_on=False)
 
     ax.set_ylim(0, 1)
     ax.set_yticks([0.25, 0.50, 0.75, 1.00])
@@ -939,6 +977,13 @@ def _panel_phase_waterfall(ax, dyn):
         x0 = (ph.start_time_s - t0) / span * 100.0
         w = ph.duration_s / span * 100.0
         ax.barh(y_mini, w, left=x0, height=0.05, color=color, alpha=0.64, edgecolor="none")
+
+    # 2.2.0: say what each bar is.  The upper bar groups the phases by type
+    # (it is not a time axis); only the lower bar is chronological.
+    ax.text(0.0, y_main + 0.12, "Share of the duration by phase type (not in time order)",
+            ha="left", va="bottom", fontsize=7.2, color="#475569")
+    ax.text(0.0, y_mini + 0.045, "Timeline (chronological; 0-100 % of the excerpt)",
+            ha="left", va="bottom", fontsize=7.2, color="#475569")
 
     leg = ax.legend(
         handles=handles,

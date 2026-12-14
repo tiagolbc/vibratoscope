@@ -53,6 +53,21 @@ Main outputs
    - complex_or_irregular
    - insufficient_data
 
+Version 2.2.0 (audit corrections)
+---------------------------------
+* The spectrum, the rolling track and the cycle shape are computed on the
+  de-drifted contour (not band-passed), in a band that reaches 3.5 x the
+  vibrato rate, so harmonics 2 and 3 of the rate are measured.
+* Every spectral band follows the main lobe of the analysis window; window
+  leakage is no longer reported as a second component.
+* Cycles are cut at the phase of the fundamental, resampled uniformly in
+  time, and cycles within edge_guard_s of the excerpt ends are excluded.
+* Harmonic amplitudes of the mean cycle (H2/H1, H3/H1, distortion and its
+  noise floor) are reported; asymmetries are signed and taken from the
+  harmonic model of the mean cycle; waveform similarity is leave-one-out.
+* Labels are decided by cycle repeatability and harmonic distortion, not by
+  spectral purity (which also responds to rate variation and F0 noise).
+
 Interpretation note
 -------------------
 The DAFmod-like value implemented here is NOT claimed to be a literal
@@ -90,19 +105,39 @@ MODULATION_SHAPE_DEFAULTS: Dict[str, float | str | bool | int] = {
     "entropy_bin_width_hz": 0.50,
     "top_n_components": 5,
     "interpolate_dominant_peak": True,
-    "asymmetry_complete_cycles_only": True,
-    "asymmetry_upsample_factor": 10,
+    "asymmetry_complete_cycles_only": True,   # unused since 2.2.0 (kept for compatibility)
+    "asymmetry_upsample_factor": 10,          # unused since 2.2.0 (kept for compatibility)
+
+    # 2.2.0: analysis band = [min_mod_freq_hz, max(max_mod_freq_hz,
+    # harmonic_band_factor x dominant frequency)], at most 0.45 fs.
+    "harmonic_band_factor": 3.5,
+    # "shape" = de-drifted contour (keeps harmonics); "vibrato_band" = the
+    # band-passed component used before 2.2.0.
+    "spectrum_source": "shape",
+    # A second component must exceed this multiple of the highest window
+    # side lobe (Hann: 3 x 7.1e-4 = -27 dB re. the dominant peak).
+    "second_leakage_margin": 3.0,
 
     # Rolling spectrum
     "compute_rolling_shape": True,
     "rolling_window_s": 0.80,
     "rolling_step_s": 0.10,
     "rolling_min_valid_fraction": 0.60,
+    # 2.2.0: the rolling window is never shorter than this many vibrato
+    # periods (a Hann window needs > 4 periods to separate harmonic 2).
+    "rolling_min_periods": 6.0,
 
     # Cycle-shape analysis
     "cycle_points": 100,
     "min_cycles_for_shape": 3,
     "min_samples_per_cycle": 5,
+    # 2.2.0: cycles closer than this to either end of the excerpt are not
+    # used (transient of the reference pitch line).
+    "edge_guard_s": 0.5,
+    # "fundamental": cycle boundaries from the phase of the 0.5-1.5 x rate
+    # component of the analysed contour; "supplied": use the given phase.
+    "cycle_phase_source": "fundamental",
+    "max_harmonics": 5,
 
     # Interpretation thresholds. These are deliberately conservative and
     # should be treated as transparent heuristics, not validated cutoffs.
@@ -115,7 +150,18 @@ MODULATION_SHAPE_DEFAULTS: Dict[str, float | str | bool | int] = {
     "high_purity_ratio": 0.78,
     "high_sine_template_correlation": 0.995,
     "max_sine_template_nrmse": 0.030,
+    # Applied to the amplitude of the fundamental of the mean cycle.
     "min_shape_half_range_cents": 8.0,
+    # 2.2.0: harmonic distortion (sqrt(sum A_k^2, k>=2) / A_1) below which
+    # the mean cycle is called sinusoidal.
+    "max_sinusoidal_thd": 0.05,
+    # Mean-cycle descriptors are reported only above this leave-one-out
+    # similarity (None -> moderate_waveform_similarity).
+    "min_similarity_for_shape": 0.55,
+    # Presence test: between the moderate and the high similarity threshold
+    # a dominant main-lobe power fraction below this value means that no
+    # periodic vibrato dominates the contour.
+    "min_dominant_band_fraction_for_shape": 0.35,
 }
 
 
@@ -138,7 +184,8 @@ MODULATION_SHAPE_OPTION_HELP: Dict[str, str] = {
         "over time."
     ),
     "rolling_window_s": (
-        "Duration of the rolling window used for local modulation-shape analysis."
+        "Duration of the rolling window used for local modulation-shape analysis. "
+        "It is lengthened to at least six vibrato periods when shorter."
     ),
     "rolling_step_s": (
         "Step size between rolling windows. Smaller values produce denser local tracks."
@@ -181,6 +228,8 @@ class ModulationShapeResult:
     # Top spectral components
     top_component_freqs_hz: np.ndarray = field(default_factory=lambda: np.array([], dtype=float))
     top_component_power_fractions: np.ndarray = field(default_factory=lambda: np.array([], dtype=float))
+    analysis_band_high_hz: float = np.nan
+    mainlobe_halfwidth_hz: float = np.nan
 
     # Cycle waveform-shape metrics
     n_shape_cycles: int = 0
@@ -192,8 +241,21 @@ class ModulationShapeResult:
     sine_template_nrmse: float = np.nan
     waveform_template: np.ndarray = field(default_factory=lambda: np.array([], dtype=float))
     cycle_waveforms: np.ndarray = field(default_factory=lambda: np.empty((0, 0), dtype=float))
+    model_cycle_cents: np.ndarray = field(default_factory=lambda: np.array([], dtype=float))
+    edge_guard_s: float = np.nan
 
-    # Asymmetry / non-sinusoidal shape descriptors
+    # Harmonic model of the mean cycle (2.2.0); ratios are amplitude ratios
+    # to the fundamental, corrected for noise bias.
+    fundamental_amplitude_cents: float = np.nan
+    harmonics_used: int = 0
+    harmonic2_amplitude_ratio: float = np.nan
+    harmonic2_phase_rad: float = np.nan
+    harmonic3_amplitude_ratio: float = np.nan
+    harmonic_distortion_thd: float = np.nan
+    harmonic_distortion_noise_floor: float = np.nan
+    rise_fraction: float = np.nan
+
+    # Asymmetry descriptors (signed since 2.2.0; see _cycle_harmonic_model)
     positive_excursion_mean_cents: float = np.nan
     negative_excursion_mean_cents: float = np.nan
     pos_neg_balance_ratio: float = np.nan
@@ -209,6 +271,8 @@ class ModulationShapeResult:
     rolling_dominant_band_power_fraction: np.ndarray = field(default_factory=lambda: np.array([], dtype=float))
     rolling_purity_ratio: np.ndarray = field(default_factory=lambda: np.array([], dtype=float))
     rolling_spectral_entropy: np.ndarray = field(default_factory=lambda: np.array([], dtype=float))
+    rolling_window_s_used: float = np.nan
+    rolling_window_periods: float = np.nan
 
     notes: List[str] = field(default_factory=list)
 
@@ -309,6 +373,36 @@ def _corr_safe(x: np.ndarray, y: np.ndarray) -> float:
     return float(np.corrcoef(xv, yv)[0, 1])
 
 
+
+
+# -----------------------------------------------------------------------------
+# Window helpers (2.2.0)
+# -----------------------------------------------------------------------------
+
+def _window_leakage_properties(win: np.ndarray, fs: float) -> Dict[str, float]:
+    """
+    Main-lobe half-width (Hz), RMS width of the main lobe (Hz) and highest
+    side-lobe power relative to the peak, measured on the window itself.
+
+    For a Hann window of duration T these are 2/T, about 0.53/T and
+    7.1e-4 (-31.5 dB).  Every frequency band used by the spectrum
+    descriptors is scaled with these values, so that the descriptors do not
+    change with the excerpt duration for the same modulation.
+    """
+    n = int(win.size)
+    pad = 16
+    w_spec = np.abs(np.fft.rfft(win, n=pad * n)) ** 2
+    df = float(fs) / float(pad * n)
+    rising = np.where(np.diff(w_spec) > 0)[0]
+    null = int(rising[0]) if rising.size else int(w_spec.size - 1)
+    null = max(null, 1)
+    f = np.arange(null + 1, dtype=float) * df
+    main = w_spec[: null + 1]
+    rms = float(np.sqrt(np.sum(f ** 2 * main) / np.sum(main)))
+    side = float(np.max(w_spec[null:]) / w_spec[0]) if null < w_spec.size - 1 else 0.0
+    return {"halfwidth_hz": float(null * df), "rms_hz": rms, "sidelobe_ratio": side}
+
+
 # -----------------------------------------------------------------------------
 # Spectrum analysis
 # -----------------------------------------------------------------------------
@@ -319,10 +413,29 @@ def compute_modulation_spectrum(
     options: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Compute the vibrato-band modulation spectrum of the de-drifted F0 contour.
+    Compute the modulation spectrum of a de-drifted F0 contour in cents.
 
-    This operates on the vibrato modulation component in cents, not on the raw
-    audio waveform.
+    2.2.0 definitions
+    -----------------
+    * The dominant component is searched between min_mod_freq_hz and
+      max_mod_freq_hz.  The analysis band then extends up to
+      harmonic_band_factor x dominant frequency (at most 0.45 fs), so that
+      harmonics 2 and 3 of the vibrato rate are inside the band.
+    * All bands follow the main lobe of the analysis window (half-width
+      2/T for the Hann window): the dominant band is the main lobe of the
+      dominant peak, and a "second" component is accepted only if it is a
+      local maximum outside 1.5 main-lobe half-widths and above the window
+      side-lobe level.  If nothing qualifies, the second frequency, power and
+      band fraction are NaN and the second-to-dominant ratio is 0 (purity 1);
+      if the excerpt is too short for any search, the ratio and the purity
+      are NaN as well.
+    * dominant_power_fraction is the main-lobe band fraction (identical to
+      dominant_band_power_fraction).  The former single-bin fraction changed
+      with the zero-padding factor.
+    * Spectral entropy uses bins one main lobe wide, centred on the dominant
+      frequency: 0 for a single sinusoid at any rate and duration, 1 for a
+      flat spectrum over the analysis band.
+    * Spectral bandwidth is corrected for the width of the window main lobe.
     """
     opts = dict(MODULATION_SHAPE_DEFAULTS)
     if options:
@@ -344,17 +457,12 @@ def compute_modulation_spectrum(
     if not np.isfinite(fs) or fs <= 0:
         return _empty_spectrum_result()
 
-    # Ensure uniform-ish grid. The dynamics module should already provide this,
-    # but this makes the function safer for external use.
     t0 = float(t[0])
     t1 = float(t[-1])
     if t1 <= t0:
         return _empty_spectrum_result()
 
-    # 2.1.0: exact 1/fs spacing.  The former floor((t1 - t0) * fs) + 1
-    # with linspace lost one sample whenever the product fell just below an
-    # integer in floating point (e.g. 2.99 * 100 = 298.999...), stretching
-    # the grid and biasing the dominant modulation frequency by +0.3%.
+    # 2.1.0: exact 1/fs spacing.
     n_uniform = int(np.floor((t1 - t0) * fs + 1e-6)) + 1
     if n_uniform < 8:
         return _empty_spectrum_result()
@@ -373,6 +481,8 @@ def compute_modulation_spectrum(
         win = get_window(window_type, y_uniform.size, fftbins=True)
     except Exception:
         win = np.hanning(y_uniform.size)
+    leak = _window_leakage_properties(np.asarray(win, dtype=float), fs)
+    lobe_hw = float(leak["halfwidth_hz"])
 
     yw = y_uniform * win
 
@@ -382,118 +492,128 @@ def compute_modulation_spectrum(
     spec = np.fft.rfft(yw, n=n_fft)
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / fs)
     power = np.abs(spec) ** 2
+    df = float(freqs[1] - freqs[0])
 
     low = float(opts["min_mod_freq_hz"])
     high = float(opts["max_mod_freq_hz"])
-    band = np.isfinite(freqs) & (freqs >= low) & (freqs <= high) & np.isfinite(power)
 
-    if np.sum(band) < 3:
+    # Dominant component: searched in the vibrato band only.
+    vib_band = np.isfinite(power) & (freqs >= low) & (freqs <= high)
+    if np.sum(vib_band) < 3:
         return _empty_spectrum_result()
-
-    f_band = freqs[band]
-    p_band = power[band].astype(float)
-    p_band[p_band < 0] = 0.0
-    total = float(np.sum(p_band))
-
-    if not np.isfinite(total) or total <= 0:
+    vib_idx = np.where(vib_band)[0]
+    dom_bin = int(vib_idx[np.argmax(power[vib_idx])])
+    dom_freq = float(freqs[dom_bin])
+    dom_power = float(power[dom_bin])
+    if not np.isfinite(dom_power) or dom_power <= 0:
         return _empty_spectrum_result()
-
-    p_norm = p_band / total
-
-    # Dominant component.
-    dom_idx = int(np.argmax(p_band))
-    dom_freq = float(f_band[dom_idx])
-    # 2.1.0: quadratic interpolation of the log-power peak (QIFFT; Smith &
-    # Serra 1987) removes the FFT-grid quantization of the dominant
-    # modulation frequency (up to half a bin, 0.012 Hz at 3 s).
-    if bool(opts.get("interpolate_dominant_peak", True)) and 0 < dom_idx < p_band.size - 1:
-        a, b, c = np.log(np.maximum(p_band[dom_idx - 1:dom_idx + 2], 1e-300))
+    # 2.1.0: quadratic interpolation of the log-power peak (QIFFT).
+    if bool(opts.get("interpolate_dominant_peak", True)) and 0 < dom_bin < power.size - 1:
+        a, b, c = np.log(np.maximum(power[dom_bin - 1:dom_bin + 2], 1e-300))
         denom = a - 2.0 * b + c
         if np.isfinite(denom) and denom < 0:
             offset = float(np.clip(0.5 * (a - c) / denom, -0.5, 0.5))
-            dom_freq = float(dom_freq + offset * (f_band[1] - f_band[0]))
-    dom_power = float(p_band[dom_idx])
-    dom_fraction = float(p_norm[dom_idx])
+            dom_freq = float(dom_freq + offset * df)
 
-    # Band-integrated dominant fraction. This is more meaningful than a
-    # single FFT-bin fraction when the spectrum is windowed and zero-padded.
-    band_halfwidth_hz = float(opts.get("dominant_band_halfwidth_hz", 0.50))
+    # 2.2.0: analysis band relative to the vibrato rate, so that harmonics 2
+    # and 3 are not cut off.
+    harmonic_factor = _finite_or_nan(opts.get("harmonic_band_factor", 3.5))
+    high_eff = high
+    if np.isfinite(harmonic_factor) and harmonic_factor > 0:
+        high_eff = max(high, harmonic_factor * dom_freq)
+    high_eff = float(max(min(high_eff, 0.45 * fs), min(high, 0.5 * fs)))
+
+    band = np.isfinite(freqs) & (freqs >= low) & (freqs <= high_eff) & np.isfinite(power)
+    f_band = freqs[band]
+    p_band = power[band].astype(float)
+    total = float(np.sum(p_band))
+    if f_band.size < 3 or not np.isfinite(total) or total <= 0:
+        return _empty_spectrum_result()
+    p_norm = p_band / total
+
+    # Dominant band = main lobe of the dominant peak.
+    band_halfwidth_hz = _finite_or_nan(opts.get("dominant_band_halfwidth_hz", 0.50))
     if not np.isfinite(band_halfwidth_hz) or band_halfwidth_hz <= 0:
         band_halfwidth_hz = 0.50
+    band_halfwidth_hz = max(band_halfwidth_hz, lobe_hw)
     dom_band_mask = np.abs(f_band - dom_freq) <= band_halfwidth_hz
-    dominant_band_fraction = float(np.sum(p_norm[dom_band_mask])) if np.any(dom_band_mask) else dom_fraction
+    dominant_band_fraction = float(np.sum(p_norm[dom_band_mask]))
+    dom_fraction = dominant_band_fraction
 
-    # Second independent component, excluding a small region around dominant.
-    exclude_hz = float(opts.get("exclude_near_dominant_hz", 0.60))
-    second_mask = np.abs(f_band - dom_freq) >= exclude_hz
-    if np.any(second_mask):
-        p_second_region = p_band.copy()
-        p_second_region[~second_mask] = -np.inf
-        sec_idx = int(np.argmax(p_second_region))
-        sec_freq = float(f_band[sec_idx]) if np.isfinite(p_second_region[sec_idx]) else np.nan
-        sec_power = float(p_band[sec_idx]) if np.isfinite(p_second_region[sec_idx]) else np.nan
-    else:
-        sec_freq = np.nan
-        sec_power = np.nan
+    # Second independent component: local maximum outside the main lobe of
+    # the dominant peak and above the side-lobe (leakage) level.
+    exclude_hz = max(float(opts.get("exclude_near_dominant_hz", 0.60)), 1.5 * lobe_hw)
+    leakage_floor = float(opts.get("second_leakage_margin", 3.0)) * max(float(leak["sidelobe_ratio"]), 1e-6)
+    search_mask = np.abs(f_band - dom_freq) >= exclude_hz
+    searchable = float(np.sum(search_mask)) * df >= 2.0 * lobe_hw
 
-    if np.isfinite(sec_power):
-        sec_band_mask = (np.abs(f_band - sec_freq) <= band_halfwidth_hz) & (~dom_band_mask)
-        second_band_fraction = float(np.sum(p_norm[sec_band_mask])) if np.any(sec_band_mask) else float(sec_power / total)
-    else:
-        second_band_fraction = np.nan
+    sec_freq = np.nan
+    sec_power = np.nan
+    second_band_fraction = np.nan
+    second_to_dom = np.nan
+    purity_ratio = np.nan
+    peaks, _ = find_peaks(p_band)
+    if searchable:
+        cand = [int(i) for i in peaks if search_mask[i] and p_band[i] >= leakage_floor * dom_power]
+        if cand:
+            sec_idx = cand[int(np.argmax(p_band[cand]))]
+            sec_freq = float(f_band[sec_idx])
+            sec_power = float(p_band[sec_idx])
+            sec_band_mask = (np.abs(f_band - sec_freq) <= band_halfwidth_hz) & (~dom_band_mask)
+            second_band_fraction = float(np.sum(p_norm[sec_band_mask]))
+            second_to_dom = float(second_band_fraction / dominant_band_fraction)
+            purity_ratio = float(dominant_band_fraction / (dominant_band_fraction + second_band_fraction))
+        else:
+            # The band was searched and holds nothing above the leakage level.
+            second_to_dom = 0.0
+            purity_ratio = 1.0
 
-    if np.isfinite(second_band_fraction) and dominant_band_fraction > 0:
-        second_to_dom = float(second_band_fraction / dominant_band_fraction)
-        # DAFmod-inspired, but transparent: 1.0 means the dominant band greatly
-        # exceeds the second independent band; 0.5 means equal bands.
-        purity_ratio = float(dominant_band_fraction / (dominant_band_fraction + second_band_fraction))
-    elif np.isfinite(sec_power) and dom_power > 0:
-        second_to_dom = float(sec_power / dom_power)
-        purity_ratio = float(dom_power / (dom_power + sec_power))
-    else:
-        second_to_dom = np.nan
-        purity_ratio = np.nan
-
-    # Normalized spectral entropy: 0 = concentrated; 1 = flat/complex.
-    # Use coarse frequency bins so zero-padding does not artificially inflate entropy.
-    entropy_bin_width = float(opts.get("entropy_bin_width_hz", 0.50))
+    # Normalized spectral entropy on bins one main lobe wide, centred on the
+    # dominant frequency.
+    entropy_bin_width = _finite_or_nan(opts.get("entropy_bin_width_hz", 0.50))
     if not np.isfinite(entropy_bin_width) or entropy_bin_width <= 0:
         entropy_bin_width = 0.50
-    bins = np.arange(low, high + entropy_bin_width, entropy_bin_width)
-    if bins.size < 3 or bins[-1] < high:
-        bins = np.append(bins, high)
-    hist, _ = np.histogram(f_band, bins=bins, weights=p_band)
-    if np.sum(hist) > 0 and hist.size > 1:
-        p_entropy = hist / np.sum(hist)
-        p_safe = p_entropy[p_entropy > 0]
-        entropy = float(-np.sum(p_safe * np.log(p_safe)) / np.log(hist.size))
-    else:
-        p_safe = p_norm[p_norm > 0]
-        entropy = float(-np.sum(p_safe * np.log(p_safe)) / np.log(p_norm.size)) if p_safe.size > 1 else 0.0
-
-    concentration = float(1.0 - entropy)
+    entropy_bin_width = max(entropy_bin_width, 2.0 * lobe_hw)
+    k_lo = int(np.floor((low - dom_freq) / entropy_bin_width - 0.5))
+    k_hi = int(np.ceil((high_eff - dom_freq) / entropy_bin_width + 0.5))
+    edges = dom_freq + (np.arange(k_lo, k_hi + 1, dtype=float) + 0.5) * entropy_bin_width
+    edges = np.unique(np.clip(edges, low, high_eff))
+    entropy = np.nan
+    if edges.size >= 3:
+        hist, _ = np.histogram(f_band, bins=edges, weights=p_band)
+        if np.sum(hist) > 0:
+            p_entropy = hist / np.sum(hist)
+            p_safe = p_entropy[p_entropy > 0]
+            entropy = float(-np.sum(p_safe * np.log(p_safe)) / np.log(hist.size))
+            entropy = float(np.clip(entropy, 0.0, 1.0))
+    concentration = float(1.0 - entropy) if np.isfinite(entropy) else np.nan
 
     centroid = float(np.sum(f_band * p_norm))
-    bandwidth = float(np.sqrt(np.sum(((f_band - centroid) ** 2) * p_norm)))
+    raw_var = float(np.sum(((f_band - centroid) ** 2) * p_norm))
+    # Width that one sinusoid at the dominant frequency would show in this
+    # band because of the window alone; removed from the variance.
+    win_power = np.abs(np.fft.rfft(win, n=n_fft)) ** 2
+    offsets = np.abs(f_band - dom_freq)
+    win_at = np.interp(offsets, np.arange(win_power.size, dtype=float) * df, win_power)
+    win_var = float(np.sum(offsets ** 2 * win_at) / np.sum(win_at)) if np.sum(win_at) > 0 else 0.0
+    bandwidth = float(np.sqrt(max(raw_var - win_var, 0.0)))
 
-    # Top components using local peaks if possible; fallback to raw sorted bins.
+    # Top components: local maxima above the leakage level, each described by
+    # the power fraction of its own main lobe.
     top_n = max(1, int(opts.get("top_n_components", 5)))
-    peaks, _ = find_peaks(p_band)
-    if peaks.size > 0:
-        order = peaks[np.argsort(p_band[peaks])[::-1]]
-    else:
-        order = np.argsort(p_band)[::-1]
-
-    # Keep components separated enough to avoid reporting the same broad peak.
-    selected: List[int] = []
+    dom_local = int(np.argmin(np.abs(f_band - dom_freq)))
+    order = [int(i) for i in peaks[np.argsort(p_band[peaks])[::-1]] if p_band[i] >= leakage_floor * dom_power]
+    selected: List[int] = [dom_local]
     for idx in order:
         if len(selected) >= top_n:
             break
         if all(abs(f_band[idx] - f_band[j]) >= exclude_hz for j in selected):
             selected.append(int(idx))
-
-    top_freqs = np.asarray([f_band[i] for i in selected], dtype=float)
-    top_fracs = np.asarray([p_norm[i] for i in selected], dtype=float)
+    top_freqs = np.asarray([dom_freq] + [f_band[i] for i in selected[1:]], dtype=float)
+    top_fracs = np.asarray(
+        [float(np.sum(p_norm[np.abs(f_band - f_band[i]) <= band_halfwidth_hz])) for i in selected],
+        dtype=float,
+    )
 
     return {
         "spectrum_freq_hz": f_band,
@@ -514,6 +634,10 @@ def compute_modulation_spectrum(
         "modulation_spectral_bandwidth_hz": bandwidth,
         "top_component_freqs_hz": top_freqs,
         "top_component_power_fractions": top_fracs,
+        "analysis_band_low_hz": low,
+        "analysis_band_high_hz": high_eff,
+        "mainlobe_halfwidth_hz": lobe_hw,
+        "spectrum_duration_s": float(n_uniform / fs),
     }
 
 
@@ -537,12 +661,57 @@ def _empty_spectrum_result() -> Dict[str, Any]:
         "modulation_spectral_bandwidth_hz": np.nan,
         "top_component_freqs_hz": np.array([], dtype=float),
         "top_component_power_fractions": np.array([], dtype=float),
+        "analysis_band_low_hz": np.nan,
+        "analysis_band_high_hz": np.nan,
+        "mainlobe_halfwidth_hz": np.nan,
+        "spectrum_duration_s": np.nan,
     }
 
 
 # -----------------------------------------------------------------------------
 # Cycle waveform shape
 # -----------------------------------------------------------------------------
+
+def _fundamental_phase(y: np.ndarray, fs: float, f0_hz: float, taper_s: float = 0.0) -> Optional[np.ndarray]:
+    """
+    Unwrapped phase of the fundamental modulation component.
+
+    The contour is restricted to 0.5-1.5 x f0 (raised-cosine edges, zero
+    phase) before the analytic signal is formed.  Harmonics and broadband
+    F0 noise therefore do not move the cycle boundaries.  The first and last
+    taper_s seconds (the edge guard, where no cycle is used) are faded with a
+    raised cosine so that the excerpt ends and the reference-line transient
+    do not ring into the retained cycles; a taper changes the amplitude of
+    the analytic signal there, not its phase.
+    """
+    if not (np.isfinite(fs) and np.isfinite(f0_hz)) or f0_hz <= 0 or y.size < 8:
+        return None
+    n = int(y.size)
+    y0 = y - np.mean(y)
+    ramp = int(min(max(float(taper_s), 1.0 / f0_hz) * fs, n // 4))
+    if ramp >= 2:
+        fade = 0.5 - 0.5 * np.cos(np.pi * (np.arange(ramp, dtype=float) + 0.5) / ramp)
+        y0 = y0.copy()
+        y0[:ramp] *= fade
+        y0[-ramp:] *= fade[::-1]
+    spec = np.fft.fft(y0)
+    f = np.fft.fftfreq(n, d=1.0 / fs)
+    gain = np.zeros(n, dtype=float)
+    lo0, lo1, hi1, hi0 = 0.5 * f0_hz, 0.65 * f0_hz, 1.35 * f0_hz, 1.5 * f0_hz
+    pos = f > 0
+    fp = f[pos]
+    g = np.zeros(fp.size, dtype=float)
+    g[(fp >= lo1) & (fp <= hi1)] = 1.0
+    rise = (fp > lo0) & (fp < lo1)
+    fall = (fp > hi1) & (fp < hi0)
+    g[rise] = 0.5 - 0.5 * np.cos(np.pi * (fp[rise] - lo0) / (lo1 - lo0))
+    g[fall] = 0.5 + 0.5 * np.cos(np.pi * (fp[fall] - hi1) / (hi0 - hi1))
+    gain[pos] = 2.0 * g
+    analytic = np.fft.ifft(spec * gain)
+    if not np.any(np.abs(analytic) > 0):
+        return None
+    return np.unwrap(np.angle(analytic))
+
 
 def compute_cycle_waveform_similarity(
     times: np.ndarray,
@@ -551,10 +720,25 @@ def compute_cycle_waveform_similarity(
     options: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Estimate whether the modulation waveform repeats consistently across cycles.
+    Cut the contour into cycles and describe the repeated cycle shape.
 
-    This is important because a repeated non-sinusoidal waveform can be regular
-    even if its spectrum is not concentrated in one pure sinusoidal component.
+    2.2.0 definitions
+    -----------------
+    * Cycle boundaries are the 2 pi crossings of the phase of the fundamental
+      component (0.5-1.5 x dominant frequency); phase 0 is the crest of the
+      fundamental.  A supplied phase is used only with
+      cycle_phase_source="supplied" or when no dominant frequency exists.
+    * Each cycle is resampled uniformly in TIME between its two boundaries
+      (cubic).  Resampling uniformly in the instantaneous phase of a signal
+      that contains harmonics removed part of those harmonics.
+    * Cycles closer than edge_guard_s to either end of the excerpt are not
+      used: the reference line (and so the de-drifted contour) is wrong there.
+    * Similarity is leave-one-out: each cycle is correlated with the median
+      of the OTHER cycles.  The index is 100 x max(mean r, 0).
+    * Harmonics 1..K of the cycle are measured per cycle (K limited by the
+      contour sampling rate), referred to the phase of the fundamental and
+      averaged; ratios are corrected for the noise bias with the standard
+      error across cycles.
     """
     opts = dict(MODULATION_SHAPE_DEFAULTS)
     if options:
@@ -574,25 +758,30 @@ def compute_cycle_waveform_similarity(
     y = x.copy()
     y[~np.isfinite(y)] = np.nan
     y_fill = _nan_interp_1d(y)
+    fs = _safe_sampling_rate(t)
 
-    if phase_rad is not None:
-        ph = _as_float_array(phase_rad)
-        if ph.size != n:
-            ph = None
-    else:
-        ph = None
+    f0_hint = _finite_or_nan(opts.get("_fundamental_hz", np.nan))
+    if not np.isfinite(f0_hint):
+        f0_hint = _finite_or_nan(compute_modulation_spectrum(t, y_fill, options=opts)["dominant_mod_freq_hz"])
 
-    if ph is None or not np.any(np.isfinite(ph)):
+    guard = _finite_or_nan(opts.get("edge_guard_s", 0.5))
+    if not np.isfinite(guard) or guard < 0:
+        guard = 0.5
+
+    ph = None
+    source = str(opts.get("cycle_phase_source", "fundamental")).strip().lower()
+    if source != "supplied" and np.all(np.isfinite(t)):
+        ph = _fundamental_phase(y_fill, fs, f0_hint, taper_s=guard)
+    if ph is None and phase_rad is not None:
+        ph_in = _as_float_array(phase_rad)
+        if ph_in.size == n and np.any(np.isfinite(ph_in)):
+            ph = np.unwrap(_nan_interp_1d(ph_in))
+    if ph is None:
         try:
-            ph = np.unwrap(np.angle(hilbert(y_fill)))
+            ph = np.unwrap(np.angle(hilbert(y_fill - np.nanmean(y_fill))))
         except Exception:
             return _empty_cycle_shape_result(opts)
-    else:
-        ph = ph[:n]
-        ph = _nan_interp_1d(ph)
-        ph = np.unwrap(ph)
 
-    # Build cycle boundaries from 2π phase crossings.
     finite_phase = np.isfinite(ph) & np.isfinite(t) & np.isfinite(y_fill)
     if np.sum(finite_phase) < 10:
         return _empty_cycle_shape_result(opts)
@@ -601,118 +790,253 @@ def compute_cycle_waveform_similarity(
     y_fill = y_fill[finite_phase]
     ph = ph[finite_phase]
 
-    # Normalize phase start to first complete cycle after the first sample.
-    phase0 = ph[0]
-    k_start = int(np.ceil(phase0 / (2.0 * np.pi)))
+    k_start = int(np.ceil(ph[0] / (2.0 * np.pi)))
     k_end = int(np.floor(ph[-1] / (2.0 * np.pi)))
-
     if k_end <= k_start:
         return _empty_cycle_shape_result(opts)
-
     targets = np.arange(k_start, k_end + 1, dtype=float) * 2.0 * np.pi
 
-    # Phase should be monotonic after unwrap for a clean component. If local
-    # glitches exist, sorting by phase allows interpolation, but duplicated phase
-    # values must be removed.
-    order = np.argsort(ph)
+    order = np.argsort(ph, kind="stable")
     ph_sorted = ph[order]
     t_sorted = t[order]
-    y_sorted = y_fill[order]
-
     keep = np.ones_like(ph_sorted, dtype=bool)
     keep[1:] = np.diff(ph_sorted) > 1e-9
     ph_sorted = ph_sorted[keep]
     t_sorted = t_sorted[keep]
-    y_sorted = y_sorted[keep]
-
-    if ph_sorted.size < 4:
+    if ph_sorted.size < 4 or t.size < 4:
         return _empty_cycle_shape_result(opts)
 
     try:
         boundary_times = np.interp(targets, ph_sorted, t_sorted)
-        # Interpolate the waveform directly in phase space.  Time-domain
-        # linear interpolation with only 6-8 samples per fast cycle can make a
-        # perfect sine appear non-sinusoidal.
-        phase_interp_kind = "cubic" if ph_sorted.size >= 4 else "linear"
-        phase_to_signal = interp1d(
-            ph_sorted,
-            y_sorted,
-            kind=phase_interp_kind,
-            bounds_error=False,
-            fill_value=np.nan,
-            assume_sorted=True,
-        )
+        time_to_signal = interp1d(t, y_fill, kind="cubic", bounds_error=False, fill_value=np.nan, assume_sorted=True)
     except Exception:
         return _empty_cycle_shape_result(opts)
 
     cycle_points = max(25, int(opts.get("cycle_points", 100)))
     min_samples_per_cycle = max(3, int(opts.get("min_samples_per_cycle", 5)))
+    t_first = float(t[0]) + guard
+    t_last = float(t[-1]) - guard
 
     cycles: List[np.ndarray] = []
     periods: List[float] = []
+    starts: List[float] = []
+    frac = np.arange(cycle_points, dtype=float) / float(cycle_points)
 
     for i in range(len(boundary_times) - 1):
-        t0 = float(boundary_times[i])
-        t1 = float(boundary_times[i + 1])
-        if not np.isfinite(t0) or not np.isfinite(t1) or t1 <= t0:
+        c0 = float(boundary_times[i])
+        c1 = float(boundary_times[i + 1])
+        if not np.isfinite(c0) or not np.isfinite(c1) or c1 <= c0:
             continue
-
-        phase_start = float(targets[i])
-        phase_end = float(targets[i + 1])
-        source_mask = (ph_sorted >= phase_start) & (ph_sorted <= phase_end)
-        if np.sum(source_mask) < min_samples_per_cycle:
+        if c0 < t_first - 1e-9 or c1 > t_last + 1e-9:
             continue
-
-        phase_grid = np.linspace(phase_start, phase_end, cycle_points, endpoint=False)
-        try:
-            cy = np.asarray(phase_to_signal(phase_grid), dtype=float)
-        except Exception:
+        if np.isfinite(fs) and (c1 - c0) * fs < min_samples_per_cycle:
             continue
-
-        if np.sum(np.isfinite(cy)) < max(10, cycle_points // 4):
+        cy = np.asarray(time_to_signal(c0 + (c1 - c0) * frac), dtype=float)
+        if not np.all(np.isfinite(cy)):
             continue
-
-        cy = _nan_interp_1d(cy)
         cycles.append(cy)
-        periods.append(t1 - t0)
+        periods.append(c1 - c0)
+        starts.append(c0)
 
+    out = _empty_cycle_shape_result(opts)
+    out["edge_guard_s"] = float(guard)
     min_cycles = int(opts.get("min_cycles_for_shape", 3))
+    out["n_shape_cycles"] = int(len(cycles))
     if len(cycles) < min_cycles:
-        return _empty_cycle_shape_result(opts)
-    complete_span = (float(boundary_times[0]), float(boundary_times[-1]))
+        return out
 
     cycle_matrix = np.vstack(cycles)
-    zcycles = np.vstack([_zscore_cycle(c) for c in cycle_matrix])
+    periods_arr = np.asarray(periods, dtype=float)
+    complete_span = (float(starts[0]), float(starts[-1] + periods[-1]))
+    centred = cycle_matrix - np.mean(cycle_matrix, axis=1, keepdims=True)
+    zcycles = np.vstack([_zscore_cycle(c) for c in centred])
     template = np.nanmedian(zcycles, axis=0)
 
-    corrs = np.asarray([_corr_safe(row, template) for row in zcycles], dtype=float)
+    # Leave-one-out similarity.
+    n_cyc = zcycles.shape[0]
+    corrs = []
+    for i in range(n_cyc):
+        others = np.delete(zcycles, i, axis=0)
+        corrs.append(_corr_safe(zcycles[i], np.nanmedian(others, axis=0)))
+    corrs = np.asarray(corrs, dtype=float)
     corrs = corrs[np.isfinite(corrs)]
-
     if corrs.size == 0:
-        sim_mean = np.nan
-        sim_sd = np.nan
-        sim_index = np.nan
+        sim_mean = sim_sd = sim_index = np.nan
     else:
-        sim_mean = float(np.nanmean(corrs))
-        sim_sd = float(np.nanstd(corrs, ddof=1)) if corrs.size > 1 else 0.0
-        # Map [-1, 1] to [0, 100], but in practice correlations below 0 mean
-        # very poor repeated-shape consistency.
-        sim_index = float(np.clip((sim_mean + 1.0) / 2.0, 0.0, 1.0) * 100.0)
+        sim_mean = float(np.mean(corrs))
+        sim_sd = float(np.std(corrs, ddof=1)) if corrs.size > 1 else np.nan
+        sim_index = float(np.clip(sim_mean, 0.0, 1.0) * 100.0)
 
-    return {
-        "n_shape_cycles": int(len(cycles)),
+    out.update({
         "waveform_similarity_mean": sim_mean,
         "waveform_similarity_sd": sim_sd,
         "waveform_similarity_index": sim_index,
         "waveform_template": template,
         "cycle_waveforms": cycle_matrix,
-        "cycle_periods_s": np.asarray(periods, dtype=float),
+        "cycle_periods_s": periods_arr,
         "complete_cycle_span_s": complete_span,
+    })
+    out.update(_cycle_harmonic_model(centred, periods_arr, fs, opts))
+    return out
+
+
+def _cycle_harmonic_model(centred: np.ndarray, periods_s: np.ndarray, fs: float, opts: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Harmonic description of the mean cycle and the shape descriptors derived
+    from it.
+
+    Model: x(theta) = sum_k A_k cos(k theta + phi_k), theta = 0 at the crest
+    of the fundamental (phi_1 = 0).
+
+    Sign conventions (all percentages are signed)
+    ---------------------------------------------
+    crest_trough_asymmetry_percent  = (crest - |trough|) / mean of both x 100;
+        positive when the upward excursion is larger than the downward one.
+    pos_neg_asymmetry_percent       = (mean of x > 0 - mean of |x < 0|) / mean
+        of both x 100, about the cycle mean; positive when the part above the
+        mean is higher (and therefore shorter) than the part below.
+    rise_fraction                   = rise time / (rise time + fall time),
+        both between 10 % and 90 % of the trough-to-crest range; 0.5 is
+        symmetric, > 0.5 means a slow rise and a fast fall.
+    slope_rise_fall_asymmetry_percent = (rise slope - fall slope) / mean of
+        both x 100 = 200 (1 - 2 rise_fraction); positive when the rise is
+        faster than the fall.
+    """
+    res = _empty_harmonic_model()
+    n_cyc, n_pts = centred.shape
+    mean_period = float(np.mean(periods_s)) if periods_s.size else np.nan
+    if not np.isfinite(mean_period) or mean_period <= 0:
+        return res
+    f_cycle = 1.0 / mean_period
+    k_max = int(opts.get("max_harmonics", 5))
+    if np.isfinite(fs) and fs > 0:
+        k_max = min(k_max, int(np.floor(0.45 * fs / f_cycle)))
+    k_max = min(k_max, n_pts // 2 - 1)
+    if k_max < 1:
+        return res
+
+    coef = np.fft.rfft(centred, axis=1)[:, 1:k_max + 1] * (2.0 / n_pts)
+    phi1 = np.angle(coef[:, 0])
+    ks = np.arange(1, k_max + 1, dtype=float)
+    rot = coef * np.exp(-1j * np.outer(phi1, ks))
+    mean_c = np.mean(rot, axis=0)
+    if n_cyc > 1:
+        se2 = np.sum(np.abs(rot - mean_c) ** 2, axis=0) / float(n_cyc * (n_cyc - 1))
+    else:
+        se2 = np.full(k_max, np.nan)
+    a1 = float(np.abs(mean_c[0]))
+    res["fundamental_amplitude_cents"] = a1
+    res["harmonics_used"] = int(k_max)
+    res["harmonic_amplitudes_cents"] = np.abs(mean_c)
+    res["harmonic_phases_rad"] = np.angle(mean_c)
+    if a1 <= 1e-9 or k_max < 2:
+        return res
+
+    debiased = np.maximum(np.abs(mean_c[1:]) ** 2 - np.nan_to_num(se2[1:], nan=0.0), 0.0)
+    res["harmonic2_amplitude_ratio"] = float(np.sqrt(debiased[0]) / a1)
+    res["harmonic2_phase_rad"] = float(np.angle(mean_c[1])) if debiased[0] > 0 else np.nan
+    if k_max >= 3:
+        res["harmonic3_amplitude_ratio"] = float(np.sqrt(debiased[1]) / a1)
+    res["harmonic_distortion_thd"] = float(np.sqrt(np.sum(debiased)) / a1)
+    res["harmonic_distortion_noise_floor"] = (
+        float(np.sqrt(np.sum(se2[1:])) / a1) if np.all(np.isfinite(se2[1:])) else np.nan
+    )
+
+    theta = np.linspace(0.0, 2.0 * np.pi, 2000, endpoint=False)
+    model = np.real(np.exp(1j * np.outer(theta, ks)) @ mean_c)
+    res["model_cycle_cents"] = np.real(
+        np.exp(1j * np.outer(2.0 * np.pi * np.arange(n_pts) / n_pts, ks)) @ mean_c
+    )
+    crest = float(np.max(model))
+    trough = float(-np.min(model))
+    if crest > 0 and trough > 0:
+        res["crest_trough_asymmetry_percent"] = float((crest - trough) / ((crest + trough) / 2.0) * 100.0)
+        rise_fraction = _rise_fraction_10_90(model)
+        res["rise_fraction"] = rise_fraction
+        if np.isfinite(rise_fraction):
+            res["slope_rise_fall_asymmetry_percent"] = float(200.0 * (1.0 - 2.0 * rise_fraction))
+    # Mean height of the part above / below the cycle mean.  The time spent
+    # above the mean is taken with interpolated zero crossings.
+    nxt = np.roll(model, -1)
+    both_pos = (model >= 0) & (nxt >= 0)
+    both_neg = (model < 0) & (nxt < 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        partial = np.maximum(model, nxt) / (np.abs(model) + np.abs(nxt))
+    above = np.where(both_pos, 1.0, np.where(both_neg, 0.0, partial))
+    duty = float(np.mean(above))
+    if 0.0 < duty < 1.0:
+        pos_mean = float(np.mean(np.maximum(model, 0.0)) / duty)
+        neg_mean = float(np.mean(np.maximum(-model, 0.0)) / (1.0 - duty))
+        if pos_mean > 0 and neg_mean > 0:
+            res["positive_excursion_mean_cents"] = pos_mean
+            res["negative_excursion_mean_cents"] = neg_mean
+            res["pos_neg_balance_ratio"] = float(pos_mean / neg_mean)
+            res["pos_neg_asymmetry_percent"] = float((pos_mean - neg_mean) / ((pos_mean + neg_mean) / 2.0) * 100.0)
+    return res
+
+
+def _rise_fraction_10_90(model: np.ndarray) -> float:
+    """
+    Rise time / (rise time + fall time) of one model cycle, both measured
+    between 10 % and 90 % of the trough-to-crest range.
+
+    The 10-90 % levels are used instead of the instants of the extrema
+    because the extrema of a band-limited or noisy cycle are flat and their
+    position is poorly defined, whereas the flanks are steep.
+    """
+    m = np.asarray(model, dtype=float)
+    if m.size < 20 or not np.all(np.isfinite(m)):
+        return np.nan
+    m = np.roll(m, -int(np.argmin(m)))            # start at the trough
+    i_crest = int(np.argmax(m))
+    lo = m[0] + 0.10 * (m[i_crest] - m[0])
+    hi = m[0] + 0.90 * (m[i_crest] - m[0])
+    rising = m[: i_crest + 1]
+    falling = np.append(m[i_crest:], m[0])
+    if rising.size < 3 or falling.size < 3 or not (m[i_crest] > m[0]):
+        return np.nan
+
+    def _first_crossing(seg: np.ndarray, level: float, upward: bool) -> float:
+        hit = np.where(seg >= level)[0] if upward else np.where(seg <= level)[0]
+        if hit.size == 0:
+            return np.nan
+        j = int(hit[0])
+        if j == 0:
+            return 0.0
+        d = seg[j] - seg[j - 1]
+        return float(j - 1 + (level - seg[j - 1]) / d) if d != 0 else float(j)
+
+    rise = _first_crossing(rising, hi, True) - _first_crossing(rising, lo, True)
+    fall = _first_crossing(falling, lo, False) - _first_crossing(falling, hi, False)
+    if not (np.isfinite(rise) and np.isfinite(fall)) or rise <= 0 or fall <= 0:
+        return np.nan
+    return float(rise / (rise + fall))
+
+
+def _empty_harmonic_model() -> Dict[str, Any]:
+    return {
+        "fundamental_amplitude_cents": np.nan,
+        "harmonics_used": 0,
+        "harmonic_amplitudes_cents": np.array([], dtype=float),
+        "harmonic_phases_rad": np.array([], dtype=float),
+        "harmonic2_amplitude_ratio": np.nan,
+        "harmonic2_phase_rad": np.nan,
+        "harmonic3_amplitude_ratio": np.nan,
+        "harmonic_distortion_thd": np.nan,
+        "harmonic_distortion_noise_floor": np.nan,
+        "model_cycle_cents": np.array([], dtype=float),
+        "crest_trough_asymmetry_percent": np.nan,
+        "rise_fraction": np.nan,
+        "slope_rise_fall_asymmetry_percent": np.nan,
+        "positive_excursion_mean_cents": np.nan,
+        "negative_excursion_mean_cents": np.nan,
+        "pos_neg_balance_ratio": np.nan,
+        "pos_neg_asymmetry_percent": np.nan,
     }
 
 
 def _empty_cycle_shape_result(opts: Dict[str, Any]) -> Dict[str, Any]:
-    return {
+    out = {
         "n_shape_cycles": 0,
         "waveform_similarity_mean": np.nan,
         "waveform_similarity_sd": np.nan,
@@ -720,57 +1044,49 @@ def _empty_cycle_shape_result(opts: Dict[str, Any]) -> Dict[str, Any]:
         "waveform_template": np.array([], dtype=float),
         "cycle_waveforms": np.empty((0, int(opts.get("cycle_points", 100))), dtype=float),
         "cycle_periods_s": np.array([], dtype=float),
+        "complete_cycle_span_s": None,
+        "edge_guard_s": np.nan,
     }
+    out.update(_empty_harmonic_model())
+    return out
 
 
 def compute_sine_template_fit(waveform_template: np.ndarray) -> Dict[str, float]:
     """
     Compare the median cycle template with the best-fitting sinusoid.
 
-    This separates two ideas:
-    - repeated waveform consistency
-    - sinusoidal purity of that repeated waveform
-
     A stable triangular or asymmetric cycle can have high waveform consistency
-    but lower sine-template similarity.
+    but lower sine-template similarity.  The template is an average over
+    cycles, so these values describe the repeatable part of the cycle only;
+    analyze_vibrato_modulation_shape reports them as NaN when the cycles do
+    not repeat (waveform similarity below min_similarity_for_shape).
     """
     y = _as_float_array(waveform_template)
     y = y[np.isfinite(y)]
+    nan_out = {
+        "sine_template_correlation": np.nan,
+        "sine_template_r2": np.nan,
+        "sine_template_nrmse": np.nan,
+    }
     if y.size < 12:
-        return {
-            "sine_template_correlation": np.nan,
-            "sine_template_r2": np.nan,
-            "sine_template_nrmse": np.nan,
-        }
+        return nan_out
 
     y = y - np.nanmean(y)
-    phase = np.linspace(0.0, 2.0 * np.pi, y.size, endpoint=False)
-    X = np.column_stack([
-        np.sin(phase),
-        np.cos(phase),
-        np.ones_like(phase),
-    ])
-
+    phase = 2.0 * np.pi * np.arange(y.size, dtype=float) / float(y.size)
+    X = np.column_stack([np.sin(phase), np.cos(phase), np.ones_like(phase)])
     try:
         beta, *_ = np.linalg.lstsq(X, y, rcond=None)
         y_hat = X @ beta
     except Exception:
-        return {
-            "sine_template_correlation": np.nan,
-            "sine_template_r2": np.nan,
-            "sine_template_nrmse": np.nan,
-        }
+        return nan_out
 
     corr = _corr_safe(y, y_hat)
-
     ss_res = float(np.nansum((y - y_hat) ** 2))
     ss_tot = float(np.nansum((y - np.nanmean(y)) ** 2))
     r2 = float(1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else np.nan
-
     amp = 0.5 * (float(np.nanpercentile(y, 95)) - float(np.nanpercentile(y, 5)))
     rmse = float(np.sqrt(np.nanmean((y - y_hat) ** 2)))
     nrmse = float(rmse / max(abs(amp), 1e-12)) if np.isfinite(rmse) else np.nan
-
     return {
         "sine_template_correlation": corr,
         "sine_template_r2": r2,
@@ -783,7 +1099,17 @@ def compute_sine_template_fit(waveform_template: np.ndarray) -> Dict[str, float]
 # -----------------------------------------------------------------------------
 
 def compute_modulation_asymmetry(vibrato_component_cents: np.ndarray) -> Dict[str, float]:
-    """Compute simple shape asymmetry descriptors around the local zero line."""
+    """
+    Sample-based asymmetry descriptors of a contour around its zero line.
+
+    Kept for direct use on clean signals.  Since 2.2.0 the percentages are
+    SIGNED (see _cycle_harmonic_model for the conventions) and the main
+    analysis takes the asymmetries from the harmonic model of the mean cycle:
+    the sample-to-sample slope measure computed here loses more than half of
+    a real asymmetry with 5 cents of F0 noise and changes with the contour
+    sampling rate.  modulation_half_range_cents is half the 5th-95th
+    percentile range (0.988 x the half-extent of a pure sinusoid).
+    """
     x = _as_float_array(vibrato_component_cents)
     x = x[np.isfinite(x)]
     if x.size < 5:
@@ -797,25 +1123,23 @@ def compute_modulation_asymmetry(vibrato_component_cents: np.ndarray) -> Dict[st
             "modulation_half_range_cents": np.nan,
         }
 
-    half_range = 0.5 * (float(np.nanpercentile(x, 95)) - float(np.nanpercentile(x, 5)))
+    p95 = float(np.nanpercentile(x, 95))
+    p05 = float(np.nanpercentile(x, 5))
+    half_range = 0.5 * (p95 - p05)
 
     pos = x[x > 0]
     neg = np.abs(x[x < 0])
-
     pos_mean = float(np.nanmean(pos)) if pos.size > 0 else np.nan
     neg_mean = float(np.nanmean(neg)) if neg.size > 0 else np.nan
-
-    if np.isfinite(pos_mean) and np.isfinite(neg_mean) and (pos_mean + neg_mean) > 0:
-        balance_ratio = float(pos_mean / (neg_mean + 1e-12))
-        asym_pct = float(abs(pos_mean - neg_mean) / ((pos_mean + neg_mean) / 2.0) * 100.0)
+    if np.isfinite(pos_mean) and np.isfinite(neg_mean) and (pos_mean + neg_mean) > 0 and neg_mean > 0:
+        balance_ratio = float(pos_mean / neg_mean)
+        asym_pct = float((pos_mean - neg_mean) / ((pos_mean + neg_mean) / 2.0) * 100.0)
     else:
         balance_ratio = np.nan
         asym_pct = np.nan
 
-    p95 = np.nanpercentile(x, 95)
-    p05 = np.nanpercentile(x, 5)
-    if np.isfinite(p95) and np.isfinite(p05) and (abs(p95) + abs(p05)) > 0:
-        crest_trough_asym = float(abs(abs(p95) - abs(p05)) / ((abs(p95) + abs(p05)) / 2.0) * 100.0)
+    if (abs(p95) + abs(p05)) > 0:
+        crest_trough_asym = float((abs(p95) - abs(p05)) / ((abs(p95) + abs(p05)) / 2.0) * 100.0)
     else:
         crest_trough_asym = np.nan
 
@@ -825,7 +1149,7 @@ def compute_modulation_asymmetry(vibrato_component_cents: np.ndarray) -> Dict[st
     rise_mean = float(np.nanmean(rise)) if rise.size > 0 else np.nan
     fall_mean = float(np.nanmean(fall)) if fall.size > 0 else np.nan
     if np.isfinite(rise_mean) and np.isfinite(fall_mean) and (rise_mean + fall_mean) > 0:
-        slope_asym = float(abs(rise_mean - fall_mean) / ((rise_mean + fall_mean) / 2.0) * 100.0)
+        slope_asym = float((rise_mean - fall_mean) / ((rise_mean + fall_mean) / 2.0) * 100.0)
     else:
         slope_asym = np.nan
 
@@ -848,7 +1172,16 @@ def compute_rolling_modulation_shape(
     times: np.ndarray,
     vibrato_component_cents: np.ndarray,
     options: Optional[Dict[str, Any]] = None,
-) -> Dict[str, np.ndarray]:
+) -> Dict[str, Any]:
+    """
+    Rolling-window spectrum descriptors.
+
+    2.2.0: the window is at least rolling_min_periods vibrato periods long
+    (default 6; option "_fundamental_hz" or the dominant frequency of the
+    whole excerpt gives the period), because a Hann window shorter than four
+    periods cannot separate the second harmonic from the fundamental.  Windows
+    that reach into the edge guard (edge_guard_s) are not computed.
+    """
     opts = dict(MODULATION_SHAPE_DEFAULTS)
     if options:
         opts.update(options)
@@ -863,17 +1196,26 @@ def compute_rolling_modulation_shape(
     if valid_t.size < 3:
         return _empty_rolling_result()
 
-    t0 = float(np.nanmin(valid_t))
-    t1 = float(np.nanmax(valid_t))
+    guard = _finite_or_nan(opts.get("edge_guard_s", 0.5))
+    guard = guard if np.isfinite(guard) and guard > 0 else 0.0
+    t0 = float(np.nanmin(valid_t)) + guard
+    t1 = float(np.nanmax(valid_t)) - guard
     if t1 <= t0:
         return _empty_rolling_result()
 
     window_s = float(opts.get("rolling_window_s", 0.80))
     step_s = float(opts.get("rolling_step_s", 0.10))
     min_valid_fraction = float(opts.get("rolling_min_valid_fraction", 0.60))
-
     if window_s <= 0 or step_s <= 0:
         return _empty_rolling_result()
+
+    f0 = _finite_or_nan(opts.get("_fundamental_hz", np.nan))
+    if not np.isfinite(f0):
+        f0 = _finite_or_nan(compute_modulation_spectrum(times, x, options=opts)["dominant_mod_freq_hz"])
+    min_periods = _finite_or_nan(opts.get("rolling_min_periods", 6.0))
+    if np.isfinite(f0) and f0 > 0 and np.isfinite(min_periods) and min_periods > 0:
+        window_s = max(window_s, min_periods / f0)
+    window_periods = float(window_s * f0) if np.isfinite(f0) else np.nan
 
     centers: List[float] = []
     dom_freqs: List[float] = []
@@ -886,8 +1228,8 @@ def compute_rolling_modulation_shape(
     while start + window_s <= t1 + 1e-9:
         end = start + window_s
         center = start + 0.5 * window_s
-        mask = (times >= start) & (times <= end)
-        if np.sum(mask) >= 5:
+        mask = (times >= start - 1e-9) & (times <= end + 1e-9)
+        if np.sum(mask) >= 8:
             local_valid = np.isfinite(x[mask])
             if np.sum(local_valid) / max(1, np.sum(mask)) >= min_valid_fraction:
                 spec = compute_modulation_spectrum(times[mask], x[mask], options=opts)
@@ -899,17 +1241,23 @@ def compute_rolling_modulation_shape(
                 entropies.append(_finite_or_nan(spec["modulation_spectral_entropy"]))
         start += step_s
 
-    return {
+    out = _empty_rolling_result()
+    if not centers or not np.any(np.isfinite(dom_freqs)):
+        return out
+    out.update({
         "rolling_centers_s": np.asarray(centers, dtype=float),
         "rolling_dominant_freq_hz": np.asarray(dom_freqs, dtype=float),
         "rolling_dominant_power_fraction": np.asarray(dom_fracs, dtype=float),
         "rolling_dominant_band_power_fraction": np.asarray(dom_band_fracs, dtype=float),
         "rolling_purity_ratio": np.asarray(purity_ratios, dtype=float),
         "rolling_spectral_entropy": np.asarray(entropies, dtype=float),
-    }
+        "rolling_window_s_used": float(window_s),
+        "rolling_window_periods": window_periods,
+    })
+    return out
 
 
-def _empty_rolling_result() -> Dict[str, np.ndarray]:
+def _empty_rolling_result() -> Dict[str, Any]:
     return {
         "rolling_centers_s": np.array([], dtype=float),
         "rolling_dominant_freq_hz": np.array([], dtype=float),
@@ -917,6 +1265,8 @@ def _empty_rolling_result() -> Dict[str, np.ndarray]:
         "rolling_dominant_band_power_fraction": np.array([], dtype=float),
         "rolling_purity_ratio": np.array([], dtype=float),
         "rolling_spectral_entropy": np.array([], dtype=float),
+        "rolling_window_s_used": np.nan,
+        "rolling_window_periods": np.nan,
     }
 
 
@@ -936,88 +1286,99 @@ def classify_modulation_shape(
     sine_template_nrmse: float = np.nan,
     modulation_half_range_cents: float = np.nan,
     second_to_dominant_power_ratio: float = np.nan,
+    harmonic_distortion_thd: float = np.nan,
+    harmonic_distortion_noise_floor: float = np.nan,
+    fundamental_amplitude_cents: float = np.nan,
 ) -> Tuple[str, str, List[str]]:
+    """
+    Shape label and reliability (2.2.0 rules).
+
+    The label is decided by (1) how well the cycles repeat (leave-one-out
+    waveform similarity) and (2) the harmonic distortion of the mean cycle
+    compared with its own noise floor.  The spectrum descriptors (dominant
+    fraction, purity, entropy, second component) are no longer used: they
+    respond to rate variation and to F0 noise as well as to cycle shape, so
+    a sinusoidal vibrato with rate jitter or tracker noise was labelled
+    non-sinusoidal or multicomponent.  Their arguments are kept for
+    compatibility.  The label "multicomponent_organized" is no longer issued.
+
+    Reliability: "low" with fewer than min_cycles_for_shape cycles, with a
+    fundamental below min_shape_half_range_cents, or when no periodic vibrato
+    shape is present (similarity < moderate_waveform_similarity, or
+    similarity < high_waveform_similarity together with a dominant band power
+    fraction < min_dominant_band_fraction_for_shape); "moderate" with fewer
+    than 5 cycles or similarity below high_waveform_similarity; otherwise
+    "good".  The dominant band fraction is used only as this presence test.
+    """
     opts = dict(MODULATION_SHAPE_DEFAULTS)
     if options:
         opts.update(options)
 
     notes: List[str] = []
     min_cycles = int(opts.get("min_cycles_for_shape", 3))
-
-    dom = _finite_or_nan(dominant_power_fraction)
-    dom_band = _finite_or_nan(dominant_band_power_fraction)
-    if not np.isfinite(dom_band):
-        dom_band = dom
-
-    pur = _finite_or_nan(purity_ratio)
-    ent = _finite_or_nan(spectral_entropy)
     sim = _finite_or_nan(waveform_similarity_mean)
     sine_corr = _finite_or_nan(sine_template_correlation)
     sine_nrmse = _finite_or_nan(sine_template_nrmse)
-    half_range = _finite_or_nan(modulation_half_range_cents)
-    second_ratio = _finite_or_nan(second_to_dominant_power_ratio)
+    thd = _finite_or_nan(harmonic_distortion_thd)
+    thd_floor = _finite_or_nan(harmonic_distortion_noise_floor)
+    amplitude = _finite_or_nan(fundamental_amplitude_cents)
+    if not np.isfinite(amplitude):
+        amplitude = _finite_or_nan(modulation_half_range_cents)
 
-    if n_shape_cycles < min_cycles and not np.isfinite(dom_band):
-        return "insufficient_data", "low", ["Insufficient data for modulation-shape analysis."]
-
-    min_half_range = float(opts.get("min_shape_half_range_cents", 8.0))
-
-    if n_shape_cycles < min_cycles:
-        reliability = "low"
-        notes.append("Few complete cycles were available for repeated-waveform analysis.")
-    elif np.isfinite(half_range) and half_range < min_half_range:
-        reliability = "low"
-        notes.append(
-            "The modulation is very weak; shape estimates may be numerically stable but acoustically fragile."
-        )
-    elif n_shape_cycles < 5:
-        reliability = "moderate"
-    else:
-        reliability = "good"
-
+    min_amplitude = float(opts.get("min_shape_half_range_cents", 8.0))
     high_sim = float(opts["high_waveform_similarity"])
     mod_sim = float(opts["moderate_waveform_similarity"])
-    high_entropy = float(opts["high_spectral_entropy"])
-    low_entropy = float(opts["low_spectral_entropy"])
-    high_dom_band = float(opts.get("high_dominant_band_fraction", 0.80))
-    high_purity = float(opts["high_purity_ratio"])
+    max_thd = float(opts.get("max_sinusoidal_thd", 0.05))
     high_sine_corr = float(opts.get("high_sine_template_correlation", 0.995))
     max_sine_nrmse = float(opts.get("max_sine_template_nrmse", 0.030))
 
-    if reliability == "low" and np.isfinite(half_range) and half_range < min_half_range:
-        label = "weak_modulation"
-        notes.append("The vibrato-band modulation is below the recommended amplitude for confident shape classification.")
-    elif np.isfinite(dom_band) and np.isfinite(pur) and np.isfinite(ent):
-        is_sinusoidal_template = (
-            np.isfinite(sine_corr)
-            and np.isfinite(sine_nrmse)
-            and sine_corr >= high_sine_corr
-            and sine_nrmse <= max_sine_nrmse
+    if n_shape_cycles < min_cycles or not np.isfinite(sim):
+        return (
+            "insufficient_data",
+            "low",
+            ["Too few complete cycles away from the excerpt edges for cycle-shape analysis."],
         )
 
-        if (
-            dom_band >= high_dom_band
-            and pur >= high_purity
-            and ent <= low_entropy
-            and is_sinusoidal_template
-        ):
-            label = "sinusoidal_like"
-            notes.append("The modulation is concentrated around one dominant component and the repeated cycle is close to a sine wave.")
-        elif np.isfinite(second_ratio) and second_ratio >= 0.15 and np.isfinite(sim) and sim >= high_sim:
-            label = "multicomponent_organized"
-            notes.append("The modulation is repeatable but contains a meaningful secondary component.")
-        elif np.isfinite(sim) and sim >= high_sim:
+    if np.isfinite(amplitude) and amplitude < min_amplitude:
+        return (
+            "weak_modulation",
+            "low",
+            ["The modulation at the vibrato rate is below the recommended amplitude for shape classification."],
+        )
+
+    dom_band = _finite_or_nan(dominant_band_power_fraction)
+    min_band = float(opts.get("min_dominant_band_fraction_for_shape", 0.35))
+    no_dominant = np.isfinite(dom_band) and dom_band < min_band
+    if sim < mod_sim or (sim < high_sim and no_dominant):
+        return (
+            "complex_or_irregular",
+            "low",
+            ["Successive cycles do not repeat a common shape (no periodic vibrato shape, or a very noisy contour); shape descriptors of the mean cycle are not reported."],
+        )
+
+    reliability = "good" if (n_shape_cycles >= 5 and sim >= high_sim) else "moderate"
+
+    if sim < high_sim:
+        label = "moderately_organized"
+        notes.append("A common cycle shape exists but successive cycles differ (noise or irregular vibrato); the shape descriptors refer to the mean cycle.")
+    elif np.isfinite(thd):
+        floor = thd_floor if np.isfinite(thd_floor) else 0.0
+        if thd >= max_thd and thd >= 2.0 * floor:
             label = "regular_non_sinusoidal"
-            notes.append("Cycle shape repeats consistently, but the repeated modulation is not a pure sinusoid.")
-        elif np.isfinite(sim) and sim >= mod_sim and pur >= 0.60:
-            label = "moderately_organized"
-            notes.append("The modulation shows some repeated organization, but not strong sinusoidal purity.")
-        elif ent >= high_entropy or (np.isfinite(sim) and sim < mod_sim):
-            label = "complex_or_irregular"
-            notes.append("The modulation spectrum and/or waveform consistency suggest complex or irregular shape.")
+            notes.append("Cycle shape repeats consistently and its harmonic distortion exceeds the noise floor.")
+        elif thd < max_thd:
+            label = "sinusoidal_like"
+            notes.append("Cycle shape repeats consistently and the mean cycle is close to a sine wave.")
         else:
             label = "mixed_shape"
-            notes.append("The modulation-shape descriptors are mixed; inspect the plot and CSV outputs.")
+            notes.append("Cycle shape repeats, but the harmonic distortion is not distinguishable from its noise floor.")
+    elif np.isfinite(sine_corr) and np.isfinite(sine_nrmse):
+        if sine_corr >= high_sine_corr and sine_nrmse <= max_sine_nrmse:
+            label = "sinusoidal_like"
+            notes.append("The repeated cycle is close to a sine wave.")
+        else:
+            label = "regular_non_sinusoidal"
+            notes.append("Cycle shape repeats consistently, but the repeated modulation is not a pure sinusoid.")
     else:
         label = "undetermined"
         notes.append("Some modulation-shape descriptors could not be computed.")
@@ -1040,6 +1401,12 @@ def analyze_vibrato_modulation_shape(
     Analyze modulation shape from a de-drifted vibrato component in cents.
 
     This is the main function to call from the GUI after vibrato_dynamics.py.
+
+    2.2.0: when the de-drifted (not band-passed) contour is supplied as
+    shape_component_cents it is used for the spectrum, the rolling track and
+    the cycle shape, because the vibrato-band component has lost the
+    harmonics of the vibrato rate.  The band-passed component is used only if
+    no shape component is given or with spectrum_source="vibrato_band".
     """
     opts = dict(MODULATION_SHAPE_DEFAULTS)
     if options:
@@ -1062,38 +1429,47 @@ def analyze_vibrato_modulation_shape(
     else:
         duration = np.nan
 
-    # The narrow vibrato-band component is appropriate for dominant-rate
-    # spectrum estimation.  Cycle shape, however, must retain harmonics above
-    # the fundamental modulation band; otherwise a triangle/sawtooth is
-    # artificially converted into a sine.  When supplied, the de-drifted
-    # residual contour is therefore used for waveform shape and asymmetry.
-    spectrum = compute_modulation_spectrum(times, vib, options=opts)
-    cycles = compute_cycle_waveform_similarity(times, shape_vib, phase_rad=phase_rad, options=opts)
-    # 2.1.0: asymmetry descriptors are computed over the complete cycles
-    # only.  Partial cycles at the excerpt edges (and the reference-line edge
-    # transient) shifted the zero line and produced 3-4% positive/negative
-    # asymmetry for a pure sinusoid.
-    asym_input = shape_vib
+    use_band_passed = str(opts.get("spectrum_source", "shape")).strip().lower() == "vibrato_band"
+    spec_signal = vib if use_band_passed else shape_vib
+    spectrum = compute_modulation_spectrum(times, spec_signal, options=opts)
+
+    inner = dict(opts)
+    inner["_fundamental_hz"] = spectrum["dominant_mod_freq_hz"]
+    cycles = compute_cycle_waveform_similarity(times, shape_vib, phase_rad=phase_rad, options=inner)
+
+    # Half-range of the contour over the complete cycles used for the shape.
+    half_range = np.nan
     span = cycles.get("complete_cycle_span_s")
-    if bool(opts.get("asymmetry_complete_cycles_only", True)) and span is not None:
-        in_span = np.isfinite(times) & (times >= span[0]) & (times < span[1])
-        if np.sum(in_span & np.isfinite(shape_vib)) >= 10:
-            asym_input = shape_vib[in_span]
-            # With about nine samples per half-cycle at 100 Hz, the sample
-            # means of positive and negative excursions depend on where the
-            # grid falls in each cycle (1-3% for a pure sine).  The contour
-            # is therefore evaluated on a ten-times finer cubic grid.
-            ts = times[in_span]
-            ok = np.isfinite(ts) & np.isfinite(asym_input)
-            if np.sum(ok) >= 4 and np.all(np.diff(ts[ok]) > 0):
-                upsample = max(1, int(opts.get("asymmetry_upsample_factor", 10)))
-                fine_t = np.linspace(ts[ok][0], ts[ok][-1], (np.sum(ok) - 1) * upsample + 1)
-                asym_input = interp1d(ts[ok], asym_input[ok], kind="cubic")(fine_t)
-    asym = compute_modulation_asymmetry(asym_input)
-    sine_fit = compute_sine_template_fit(cycles.get("waveform_template", np.array([], dtype=float)))
+    if span is not None:
+        in_span = np.isfinite(times) & (times >= span[0]) & (times < span[1]) & np.isfinite(shape_vib)
+        if np.sum(in_span) >= 10:
+            seg = shape_vib[in_span]
+            half_range = 0.5 * (float(np.percentile(seg, 95)) - float(np.percentile(seg, 5)))
+
+    sim_mean = _finite_or_nan(cycles["waveform_similarity_mean"])
+    min_sim = float(opts.get("min_similarity_for_shape", opts["moderate_waveform_similarity"]))
+    repeatable = np.isfinite(sim_mean) and sim_mean >= min_sim
+    dom_band = _finite_or_nan(spectrum.get("dominant_band_power_fraction", np.nan))
+    if (
+        repeatable
+        and sim_mean < float(opts["high_waveform_similarity"])
+        and np.isfinite(dom_band)
+        and dom_band < float(opts.get("min_dominant_band_fraction_for_shape", 0.35))
+    ):
+        repeatable = False
+    if repeatable:
+        sine_fit = compute_sine_template_fit(cycles.get("waveform_template", np.array([], dtype=float)))
+        model = {k: cycles[k] for k in _empty_harmonic_model()}
+    else:
+        # No repeated cycle: an average of phase-aligned noise looks like a
+        # sinusoid, so shape values of the mean cycle would be misleading.
+        sine_fit = compute_sine_template_fit(np.array([], dtype=float))
+        model = _empty_harmonic_model()
+        model["fundamental_amplitude_cents"] = cycles["fundamental_amplitude_cents"]
+        model["harmonics_used"] = cycles["harmonics_used"]
 
     if bool(opts.get("compute_rolling_shape", True)):
-        rolling = compute_rolling_modulation_shape(times, vib, options=opts)
+        rolling = compute_rolling_modulation_shape(times, spec_signal, options=inner)
     else:
         rolling = _empty_rolling_result()
 
@@ -1106,12 +1482,27 @@ def analyze_vibrato_modulation_shape(
         n_shape_cycles=cycles["n_shape_cycles"],
         sine_template_correlation=sine_fit["sine_template_correlation"],
         sine_template_nrmse=sine_fit["sine_template_nrmse"],
-        modulation_half_range_cents=asym.get("modulation_half_range_cents", np.nan),
+        modulation_half_range_cents=half_range,
         second_to_dominant_power_ratio=spectrum["second_to_dominant_power_ratio"],
+        harmonic_distortion_thd=model["harmonic_distortion_thd"],
+        harmonic_distortion_noise_floor=model["harmonic_distortion_noise_floor"],
+        fundamental_amplitude_cents=cycles["fundamental_amplitude_cents"],
         options=opts,
     )
 
-    # Add explicit caution so users do not confuse this with the core regularity index.
+    if cycles["n_shape_cycles"] < int(opts.get("min_cycles_for_shape", 3)):
+        guard = _finite_or_nan(cycles.get("edge_guard_s", np.nan))
+        if np.isfinite(guard) and guard > 0:
+            notes.append(
+                f"Cycles within {guard:.2f} s of the excerpt edges are excluded (reference-line transient); "
+                "a longer excerpt is needed for cycle-shape values."
+            )
+    if np.isfinite(_finite_or_nan(spectrum["dominant_mod_freq_hz"])) and not np.isfinite(_finite_or_nan(spectrum["second_mod_freq_hz"])):
+        if np.isfinite(_finite_or_nan(spectrum["second_to_dominant_power_ratio"])):
+            notes.append("No second spectral component above the window leakage level; the second-to-dominant ratio is reported as 0.")
+        else:
+            notes.append("Excerpt too short to search for a second spectral component outside the main lobe of the dominant one.")
+
     notes.append(
         "This module describes modulation shape and sinusoidal purity; it should not be read as the whole regularity construct."
     )
@@ -1139,6 +1530,8 @@ def analyze_vibrato_modulation_shape(
         modulation_spectral_bandwidth_hz=spectrum["modulation_spectral_bandwidth_hz"],
         top_component_freqs_hz=spectrum["top_component_freqs_hz"],
         top_component_power_fractions=spectrum["top_component_power_fractions"],
+        analysis_band_high_hz=spectrum["analysis_band_high_hz"],
+        mainlobe_halfwidth_hz=spectrum["mainlobe_halfwidth_hz"],
 
         n_shape_cycles=cycles["n_shape_cycles"],
         waveform_similarity_mean=cycles["waveform_similarity_mean"],
@@ -1149,14 +1542,25 @@ def analyze_vibrato_modulation_shape(
         sine_template_nrmse=sine_fit["sine_template_nrmse"],
         waveform_template=cycles["waveform_template"],
         cycle_waveforms=cycles["cycle_waveforms"],
+        model_cycle_cents=model["model_cycle_cents"],
+        edge_guard_s=_finite_or_nan(cycles.get("edge_guard_s", np.nan)),
 
-        positive_excursion_mean_cents=asym["positive_excursion_mean_cents"],
-        negative_excursion_mean_cents=asym["negative_excursion_mean_cents"],
-        pos_neg_balance_ratio=asym["pos_neg_balance_ratio"],
-        pos_neg_asymmetry_percent=asym["pos_neg_asymmetry_percent"],
-        crest_trough_asymmetry_percent=asym["crest_trough_asymmetry_percent"],
-        slope_rise_fall_asymmetry_percent=asym["slope_rise_fall_asymmetry_percent"],
-        modulation_half_range_cents=asym.get("modulation_half_range_cents", np.nan),
+        fundamental_amplitude_cents=model["fundamental_amplitude_cents"],
+        harmonics_used=int(model["harmonics_used"]),
+        harmonic2_amplitude_ratio=model["harmonic2_amplitude_ratio"],
+        harmonic2_phase_rad=model["harmonic2_phase_rad"],
+        harmonic3_amplitude_ratio=model["harmonic3_amplitude_ratio"],
+        harmonic_distortion_thd=model["harmonic_distortion_thd"],
+        harmonic_distortion_noise_floor=model["harmonic_distortion_noise_floor"],
+        rise_fraction=model["rise_fraction"],
+
+        positive_excursion_mean_cents=model["positive_excursion_mean_cents"],
+        negative_excursion_mean_cents=model["negative_excursion_mean_cents"],
+        pos_neg_balance_ratio=model["pos_neg_balance_ratio"],
+        pos_neg_asymmetry_percent=model["pos_neg_asymmetry_percent"],
+        crest_trough_asymmetry_percent=model["crest_trough_asymmetry_percent"],
+        slope_rise_fall_asymmetry_percent=model["slope_rise_fall_asymmetry_percent"],
+        modulation_half_range_cents=half_range,
 
         rolling_centers_s=rolling["rolling_centers_s"],
         rolling_dominant_freq_hz=rolling["rolling_dominant_freq_hz"],
@@ -1164,6 +1568,8 @@ def analyze_vibrato_modulation_shape(
         rolling_dominant_band_power_fraction=rolling.get("rolling_dominant_band_power_fraction", np.array([], dtype=float)),
         rolling_purity_ratio=rolling["rolling_purity_ratio"],
         rolling_spectral_entropy=rolling["rolling_spectral_entropy"],
+        rolling_window_s_used=_finite_or_nan(rolling.get("rolling_window_s_used", np.nan)),
+        rolling_window_periods=_finite_or_nan(rolling.get("rolling_window_periods", np.nan)),
 
         notes=notes,
     )
@@ -1178,25 +1584,8 @@ def analyze_modulation_shape_from_dynamics(
     """
     Convenience wrapper for direct use with VibratoDynamicsResult.
 
-    Notes
-    -----
     filename is accepted only for GUI compatibility. It is not used internally.
-    This keeps compatibility with GUI calls such as:
-
-        analyze_modulation_shape_from_dynamics(
-            dynamics_result=dyn_result,
-            filename=file_path,
-            options=shape_options,
-        )
-
-    and with older calls such as:
-
-        analyze_modulation_shape_from_dynamics(dyn_result, options=shape_options)
     """
-
-    # Backward/forward compatibility:
-    # If someone accidentally passes filename as the second positional argument,
-    # keep the module from failing.
     if options is not None and not isinstance(options, dict):
         if filename is None:
             filename = str(options)
@@ -1229,22 +1618,18 @@ def modulation_shape_result_to_dict(result: ModulationShapeResult) -> Dict[str, 
     """
     Convert scalar modulation-shape results to a CSV-friendly dictionary.
 
-    Important
-    ---------
-    This function intentionally returns BOTH:
+    Returns BOTH the legacy lowercase keys and the GUI/batch ModShape_* keys.
 
-    1. legacy lowercase keys, such as:
-       shape_label
-       dominant_mod_freq_hz
-       sine_template_correlation
-
-    2. GUI/batch-compatible ModShape_* keys, such as:
-       ModShape_ShapeLabel
-       ModShape_DominantFrequency_Hz
-       ModShape_SineTemplateCorrelation
-
-    This prevents the analysis from running correctly while the GUI still shows
-    "Shape: not run" or "N/A" in the Final Analysis summary.
+    2.2.0 changes in meaning (names unchanged)
+    ------------------------------------------
+    * *_asymmetry_percent values are signed (see _cycle_harmonic_model).
+    * dominant_power_fraction equals dominant_band_power_fraction.
+    * waveform_similarity_index is 100 x max(mean leave-one-out r, 0).
+    * second_* are NaN when no component exists above the leakage level; the
+      ratio is then 0 and the purity 1 (NaN if the excerpt is too short).
+    New keys: harmonic ratios, harmonic distortion and its noise floor,
+    fundamental amplitude, rise fraction, analysis band, main-lobe half-width,
+    edge guard and rolling window.
     """
 
     def _scalar(value: Any) -> float:
@@ -1270,11 +1655,6 @@ def modulation_shape_result_to_dict(result: ModulationShapeResult) -> Dict[str, 
 
     notes_text = " | ".join(str(x) for x in getattr(result, "notes", []) if str(x).strip())
 
-    # ------------------------------------------------------------------
-    # Legacy keys.
-    # Keep these because older CSV workflows or batch scripts may already
-    # depend on them.
-    # ------------------------------------------------------------------
     legacy = {
         "shape_duration_s": _scalar(result.duration_s),
         "shape_reliability_label": _text(result.reliability_label),
@@ -1295,8 +1675,11 @@ def modulation_shape_result_to_dict(result: ModulationShapeResult) -> Dict[str, 
         "modulation_spectral_concentration": _scalar(result.modulation_spectral_concentration),
         "modulation_spectral_centroid_hz": _scalar(result.modulation_spectral_centroid_hz),
         "modulation_spectral_bandwidth_hz": _scalar(result.modulation_spectral_bandwidth_hz),
+        "analysis_band_high_hz": _scalar(result.analysis_band_high_hz),
+        "mainlobe_halfwidth_hz": _scalar(result.mainlobe_halfwidth_hz),
 
         "n_shape_cycles": int(result.n_shape_cycles) if result.n_shape_cycles is not None else 0,
+        "edge_guard_s": _scalar(result.edge_guard_s),
         "waveform_similarity_mean": _scalar(result.waveform_similarity_mean),
         "waveform_similarity_sd": _scalar(result.waveform_similarity_sd),
         "waveform_similarity_index": _scalar(result.waveform_similarity_index),
@@ -1304,6 +1687,15 @@ def modulation_shape_result_to_dict(result: ModulationShapeResult) -> Dict[str, 
         "sine_template_correlation": _scalar(result.sine_template_correlation),
         "sine_template_r2": _scalar(result.sine_template_r2),
         "sine_template_nrmse": _scalar(result.sine_template_nrmse),
+
+        "fundamental_amplitude_cents": _scalar(result.fundamental_amplitude_cents),
+        "harmonics_used": int(result.harmonics_used),
+        "harmonic2_amplitude_ratio": _scalar(result.harmonic2_amplitude_ratio),
+        "harmonic2_phase_rad": _scalar(result.harmonic2_phase_rad),
+        "harmonic3_amplitude_ratio": _scalar(result.harmonic3_amplitude_ratio),
+        "harmonic_distortion_thd": _scalar(result.harmonic_distortion_thd),
+        "harmonic_distortion_noise_floor": _scalar(result.harmonic_distortion_noise_floor),
+        "rise_fraction": _scalar(result.rise_fraction),
 
         "positive_excursion_mean_cents": _scalar(result.positive_excursion_mean_cents),
         "negative_excursion_mean_cents": _scalar(result.negative_excursion_mean_cents),
@@ -1313,16 +1705,15 @@ def modulation_shape_result_to_dict(result: ModulationShapeResult) -> Dict[str, 
         "slope_rise_fall_asymmetry_percent": _scalar(result.slope_rise_fall_asymmetry_percent),
         "modulation_half_range_cents": _scalar(result.modulation_half_range_cents),
 
+        "rolling_window_s_used": _scalar(result.rolling_window_s_used),
+        "rolling_window_periods": _scalar(result.rolling_window_periods),
+
         "top_component_freqs_hz": _join_array(result.top_component_freqs_hz),
         "top_component_power_fractions": _join_array(result.top_component_power_fractions),
 
         "shape_notes": notes_text,
     }
 
-    # ------------------------------------------------------------------
-    # GUI / batch-compatible keys.
-    # These are the keys expected by Final Analysis and by later exports.
-    # ------------------------------------------------------------------
     modshape = {
         "ModShape_Duration_s": legacy["shape_duration_s"],
         "ModShape_ReliabilityLabel": legacy["shape_reliability_label"],
@@ -1335,8 +1726,9 @@ def modulation_shape_result_to_dict(result: ModulationShapeResult) -> Dict[str, 
 
         "ModShape_DominantPower": legacy["dominant_power"],
         "ModShape_DominantPowerFraction": legacy["dominant_power_fraction"],
+        # Name used by the GUI "not run" row.
+        "ModShape_DominantBinPowerFraction": legacy["dominant_power_fraction"],
 
-        # Both names are intentionally kept because the GUI has used both forms.
         "ModShape_DominantBandFraction": legacy["dominant_band_power_fraction"],
         "ModShape_DominantBandPowerFraction": legacy["dominant_band_power_fraction"],
 
@@ -1354,11 +1746,16 @@ def modulation_shape_result_to_dict(result: ModulationShapeResult) -> Dict[str, 
         "ModShape_SpectralConcentration": legacy["modulation_spectral_concentration"],
         "ModShape_SpectralCentroid_Hz": legacy["modulation_spectral_centroid_hz"],
         "ModShape_SpectralBandwidth_Hz": legacy["modulation_spectral_bandwidth_hz"],
+        "ModShape_AnalysisBandHigh_Hz": legacy["analysis_band_high_hz"],
+        "ModShape_MainLobeHalfWidth_Hz": legacy["mainlobe_halfwidth_hz"],
 
         # Cycle waveform consistency
         "ModShape_ShapeCyclesUsed": legacy["n_shape_cycles"],
         "ModShape_CyclesUsed": legacy["n_shape_cycles"],
+        "ModShape_EdgeGuard_s": legacy["edge_guard_s"],
         "ModShape_WaveformSimilarityMean": legacy["waveform_similarity_mean"],
+        # Name used by the GUI "not run" row.
+        "ModShape_WaveformSimilarity": legacy["waveform_similarity_mean"],
         "ModShape_WaveformSimilaritySD": legacy["waveform_similarity_sd"],
         "ModShape_WaveformSimilarityIndex": legacy["waveform_similarity_index"],
 
@@ -1368,13 +1765,25 @@ def modulation_shape_result_to_dict(result: ModulationShapeResult) -> Dict[str, 
         "ModShape_SineTemplateR2": legacy["sine_template_r2"],
         "ModShape_SineTemplateNRMSE": legacy["sine_template_nrmse"],
 
-        # Asymmetry / non-sinusoidal shape
+        # Harmonic model of the mean cycle (2.2.0)
+        "ModShape_FundamentalAmplitude_cents": legacy["fundamental_amplitude_cents"],
+        "ModShape_HarmonicsUsed": legacy["harmonics_used"],
+        "ModShape_Harmonic2AmplitudeRatio": legacy["harmonic2_amplitude_ratio"],
+        "ModShape_Harmonic2Phase_rad": legacy["harmonic2_phase_rad"],
+        "ModShape_Harmonic3AmplitudeRatio": legacy["harmonic3_amplitude_ratio"],
+        "ModShape_HarmonicDistortionTHD": legacy["harmonic_distortion_thd"],
+        "ModShape_HarmonicDistortionNoiseFloor": legacy["harmonic_distortion_noise_floor"],
+        "ModShape_RiseFraction": legacy["rise_fraction"],
+
+        # Asymmetry (signed since 2.2.0)
         "ModShape_PositiveExcursionMean_cents": legacy["positive_excursion_mean_cents"],
         "ModShape_NegativeExcursionMean_cents": legacy["negative_excursion_mean_cents"],
         "ModShape_PosNegBalanceRatio": legacy["pos_neg_balance_ratio"],
 
         "ModShape_PosNegAsymmetry_%": legacy["pos_neg_asymmetry_percent"],
         "ModShape_PosNegAsymmetryPercent": legacy["pos_neg_asymmetry_percent"],
+        # Name used by the GUI "not run" row.
+        "ModShape_PositiveNegativeAsymmetry_%": legacy["pos_neg_asymmetry_percent"],
 
         "ModShape_CrestTroughAsymmetry_%": legacy["crest_trough_asymmetry_percent"],
         "ModShape_CrestTroughAsymmetryPercent": legacy["crest_trough_asymmetry_percent"],
@@ -1385,6 +1794,9 @@ def modulation_shape_result_to_dict(result: ModulationShapeResult) -> Dict[str, 
         "ModShape_HalfRange_cents": legacy["modulation_half_range_cents"],
         "ModShape_ModulationHalfRange_cents": legacy["modulation_half_range_cents"],
 
+        "ModShape_RollingWindow_s": legacy["rolling_window_s_used"],
+        "ModShape_RollingWindowPeriods": legacy["rolling_window_periods"],
+
         # Top spectral components
         "ModShape_TopComponentFreqs_Hz": legacy["top_component_freqs_hz"],
         "ModShape_TopComponentPowerFractions": legacy["top_component_power_fractions"],
@@ -1393,21 +1805,49 @@ def modulation_shape_result_to_dict(result: ModulationShapeResult) -> Dict[str, 
         "ModShape_Notes": legacy["shape_notes"],
     }
 
-    # Return both sets.
     out = {}
     out.update(legacy)
     out.update(modshape)
     return out
 
 
+def modulation_shape_empty_dict(
+    shape_label: str = "not_run",
+    reliability_label: str = "not_available",
+    notes: str = "Modulation shape analysis was not run.",
+) -> Dict[str, Any]:
+    """
+    Dictionary with exactly the keys of modulation_shape_result_to_dict and
+    no values (NaN, 0 cycles), for files on which the analysis was not run
+    or failed.  Using it keeps the CSV columns identical in every row.
+    """
+    empty = ModulationShapeResult(
+        duration_s=np.nan,
+        reliability_label=str(reliability_label),
+        shape_label=str(shape_label),
+        notes=[str(notes)] if notes else [],
+    )
+    return modulation_shape_result_to_dict(empty)
+
+
 def modulation_shape_spectrum_to_dataframe(result: ModulationShapeResult) -> pd.DataFrame:
+    """
+    Spectrum table.  power_fraction is the fraction of the band power in one
+    FFT bin (it scales with the zero-padding factor and is meaningful only as
+    a relative curve); power_db_re_peak does not depend on it.
+    """
     n = min(result.spectrum_freq_hz.size, result.spectrum_power.size, result.spectrum_power_norm.size)
     if n == 0:
-        return pd.DataFrame(columns=["frequency_hz", "power", "power_fraction"])
+        return pd.DataFrame(columns=["frequency_hz", "power", "power_fraction", "power_db_re_peak"])
+    power = np.asarray(result.spectrum_power[:n], dtype=float)
+    peak = float(np.nanmax(power)) if np.any(np.isfinite(power)) else np.nan
+    with np.errstate(divide="ignore", invalid="ignore"):
+        db = 10.0 * np.log10(power / peak) if np.isfinite(peak) and peak > 0 else np.full(n, np.nan)
     return pd.DataFrame({
         "frequency_hz": result.spectrum_freq_hz[:n],
-        "power": result.spectrum_power[:n],
+        "power": power,
         "power_fraction": result.spectrum_power_norm[:n],
+        "power_db_re_peak": db,
     })
 
 
@@ -1439,21 +1879,22 @@ def modulation_shape_rolling_to_dataframe(result: ModulationShapeResult) -> pd.D
     })
 
 
+def _cycle_phase_axis(n_points: int) -> np.ndarray:
+    """Phase (in cycles) of the cycle samples: j / n_points, 1.0 excluded."""
+    return np.arange(int(n_points), dtype=float) / float(max(int(n_points), 1))
+
+
 def modulation_shape_waveforms_to_dataframe(result: ModulationShapeResult) -> pd.DataFrame:
     if result.cycle_waveforms.size == 0:
         return pd.DataFrame()
 
-    rows = []
     n_cycles, n_points = result.cycle_waveforms.shape
-    phase = np.linspace(0.0, 1.0, n_points)
-    for i in range(n_cycles):
-        for j in range(n_points):
-            rows.append({
-                "cycle_index": i + 1,
-                "normalized_phase": phase[j],
-                "vibrato_component_cents": result.cycle_waveforms[i, j],
-            })
-    return pd.DataFrame(rows)
+    phase = _cycle_phase_axis(n_points)
+    return pd.DataFrame({
+        "cycle_index": np.repeat(np.arange(1, n_cycles + 1), n_points),
+        "normalized_phase": np.tile(phase, n_cycles),
+        "vibrato_component_cents": np.asarray(result.cycle_waveforms, dtype=float).ravel(),
+    })
 
 
 # -----------------------------------------------------------------------------
@@ -1473,12 +1914,16 @@ def _style_ax(ax, title: str, xlabel: Optional[str] = None, ylabel: Optional[str
         spine.set_color("#365f8a")
 
 
-def _add_card(fig, ax, pad_x=0.012, pad_y=0.026) -> None:
+def _add_card(fig, ax, pad_x=0.012, pad_y=0.026, pad_bottom=None, pad_left=None) -> None:
     pos = ax.get_position()
+    pad_bottom = pad_y if pad_bottom is None else pad_bottom
+    pad_left = pad_x if pad_left is None else pad_left
+    x0 = max(0.0, pos.x0 - pad_left)
+    y0 = max(0.0, pos.y0 - pad_bottom)
     card = FancyBboxPatch(
-        (max(0.0, pos.x0 - pad_x), max(0.0, pos.y0 - pad_y)),
-        min(1.0, pos.width + 2 * pad_x),
-        min(1.0, pos.height + 2 * pad_y),
+        (x0, y0),
+        min(1.0 - x0, pos.x1 + pad_x - x0),
+        min(1.0 - y0, pos.y1 + pad_y - y0),
         boxstyle="round,pad=0.012,rounding_size=0.018",
         transform=fig.transFigure,
         linewidth=1.0,
@@ -1491,6 +1936,14 @@ def _add_card(fig, ax, pad_x=0.012, pad_y=0.026) -> None:
     fig.patches.append(card)
 
 
+def _style_legend(leg) -> None:
+    if leg:
+        leg.get_frame().set_facecolor("#0d1d31")
+        leg.get_frame().set_edgecolor("#3a638d")
+        for txt in leg.get_texts():
+            txt.set_color("#edf4ff")
+
+
 def plot_modulation_shape_panel(
     result: ModulationShapeResult,
     filename: str = "",
@@ -1498,118 +1951,179 @@ def plot_modulation_shape_panel(
     show_figure: bool = False,
 ) -> Optional[str]:
     """Create a report-style PNG for the modulation-shape analysis."""
+    import os
+    import textwrap
+
     fig = plt.figure(figsize=(15.5, 10.5), facecolor="#07111f")
-    gs = GridSpec(2, 2, figure=fig, left=0.06, right=0.96, top=0.88, bottom=0.08, wspace=0.24, hspace=0.34)
+    gs = GridSpec(2, 2, figure=fig, left=0.075, right=0.965, top=0.845, bottom=0.085, wspace=0.26, hspace=0.46)
 
-    fig.text(
-        0.5,
-        0.955,
-        "Vibrato Modulation Shape Analysis",
-        ha="center",
-        va="top",
-        fontsize=21,
-        fontweight="bold",
-        color="#edf4ff",
-    )
+    fig.text(0.5, 0.972, "Vibrato Modulation Shape Analysis", ha="center", va="top",
+             fontsize=21, fontweight="bold", color="#edf4ff")
     if filename:
-        fig.text(0.5, 0.925, str(filename), ha="center", va="top", fontsize=10.5, color="#9fb5d6")
-    fig.text(0.035, 0.965, "∿  VibratoScope", ha="left", va="top", fontsize=12.5, fontweight="bold", color="#dbeafe")
+        name = os.path.basename(str(filename)) or str(filename)
+        if len(name) > 110:
+            name = name[:53] + " ... " + name[-52:]
+        fig.text(0.5, 0.928, name, ha="center", va="top", fontsize=10.5, color="#9fb5d6")
+    fig.text(0.035, 0.972, "∿  VibratoScope", ha="left", va="top", fontsize=12.5, fontweight="bold", color="#dbeafe")
 
-    # A. Modulation spectrum
+    f_dom = _finite_or_nan(result.dominant_mod_freq_hz)
+
+    # A. Modulation spectrum (dB re. the dominant peak)
     ax1 = fig.add_subplot(gs[0, 0])
-    _style_ax(ax1, "Modulation spectrum", "Modulation frequency (Hz)", "Power fraction")
-    if result.spectrum_freq_hz.size > 0:
-        ax1.plot(result.spectrum_freq_hz, result.spectrum_power_norm, color="#38d8ff", linewidth=2.0)
-        if np.isfinite(result.dominant_mod_freq_hz):
-            ax1.axvline(result.dominant_mod_freq_hz, color="#35d64f", linestyle="--", linewidth=1.4, label=f"Dominant {result.dominant_mod_freq_hz:.2f} Hz")
+    _style_ax(ax1, "Modulation spectrum", "Modulation frequency (Hz)", "Power (dB re. dominant peak)")
+    if result.spectrum_freq_hz.size > 0 and np.any(result.spectrum_power > 0):
+        peak = float(np.nanmax(result.spectrum_power))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            level_db = 10.0 * np.log10(np.maximum(result.spectrum_power, 1e-300) / peak)
+        ax1.plot(result.spectrum_freq_hz, level_db, color="#38d8ff", linewidth=1.8)
+        ax1.set_ylim(-60.0, 4.0)
+        f_hi = float(result.spectrum_freq_hz[-1])
+        if np.isfinite(f_dom):
+            ax1.axvline(f_dom, color="#35d64f", linestyle="--", linewidth=1.4, label=f"Dominant {f_dom:.2f} Hz")
+            first = True
+            for k in (2, 3, 4):
+                if k * f_dom <= f_hi:
+                    ax1.axvline(k * f_dom, color="#9fb5d6", linestyle=":", linewidth=1.0,
+                                label="Harmonics of the dominant (2x, 3x, ...)" if first else None)
+                    first = False
         if np.isfinite(result.second_mod_freq_hz):
-            ax1.axvline(result.second_mod_freq_hz, color="#ff4d45", linestyle="--", linewidth=1.2, label=f"Second {result.second_mod_freq_hz:.2f} Hz")
-        leg = ax1.legend(loc="upper right", fontsize=8)
-        if leg:
-            leg.get_frame().set_facecolor("#0d1d31")
-            leg.get_frame().set_edgecolor("#3a638d")
-            for txt in leg.get_texts():
-                txt.set_color("#edf4ff")
+            ax1.axvline(result.second_mod_freq_hz, color="#ff4d45", linestyle="--", linewidth=1.2,
+                        label=f"Second component {result.second_mod_freq_hz:.2f} Hz")
+        _style_legend(ax1.legend(loc="upper right", fontsize=8))
     else:
         ax1.text(0.5, 0.5, "Spectrum not available", ha="center", va="center", transform=ax1.transAxes, color="#9fb5d6")
 
-    # B. Rolling shape
+    # B. Rolling spectrum descriptors
     ax2 = fig.add_subplot(gs[0, 1])
-    _style_ax(ax2, "Rolling modulation shape", "Time (s)", "Value")
-    if result.rolling_centers_s.size > 0:
-        y_dom_roll = result.rolling_dominant_band_power_fraction if result.rolling_dominant_band_power_fraction.size > 0 else result.rolling_dominant_power_fraction
-        ax2.plot(result.rolling_centers_s, y_dom_roll, color="#35d64f", linewidth=2.0, label="Dominant band fraction")
-        ax2.plot(result.rolling_centers_s, result.rolling_purity_ratio, color="#38d8ff", linewidth=2.0, label="Dominant vs second")
-        ax2.plot(result.rolling_centers_s, result.rolling_spectral_entropy, color="#ffb703", linewidth=2.0, label="Spectral entropy")
-        ax2.set_ylim(-0.05, 1.05)
-        leg = ax2.legend(loc="best", fontsize=8)
-        if leg:
-            leg.get_frame().set_facecolor("#0d1d31")
-            leg.get_frame().set_edgecolor("#3a638d")
-            for txt in leg.get_texts():
-                txt.set_color("#edf4ff")
+    win_s = _finite_or_nan(result.rolling_window_s_used)
+    win_p = _finite_or_nan(result.rolling_window_periods)
+    if np.isfinite(win_s) and np.isfinite(win_p):
+        roll_title = f"Rolling spectrum descriptors (window {win_s:.2f} s = {win_p:.1f} vibrato periods)"
     else:
-        ax2.text(0.5, 0.5, "Rolling analysis not available", ha="center", va="center", transform=ax2.transAxes, color="#9fb5d6")
+        roll_title = "Rolling spectrum descriptors"
+    _style_ax(ax2, roll_title, "Time at window centre (s)", "Dimensionless, 0 to 1")
+    if result.rolling_centers_s.size > 0:
+        marker = "o" if result.rolling_centers_s.size < 4 else None
+        ax2.plot(result.rolling_centers_s, result.rolling_dominant_band_power_fraction, color="#35d64f",
+                 linewidth=2.0, marker=marker, label="Dominant band power fraction")
+        ax2.plot(result.rolling_centers_s, result.rolling_purity_ratio, color="#38d8ff", linewidth=2.0,
+                 linestyle="--", marker=marker, label="Purity: dominant / (dominant + second)")
+        ax2.plot(result.rolling_centers_s, result.rolling_spectral_entropy, color="#ffb703", linewidth=2.0,
+                 marker=marker, label="Spectral entropy (0 = one component)")
+        ax2.set_ylim(-0.05, 1.05)
+        if np.isfinite(result.duration_s) and result.duration_s > 0:
+            ax2.set_xlim(float(result.rolling_centers_s[0]) - 0.5 * max(win_s, 0.0) if np.isfinite(win_s) else None,
+                         float(result.rolling_centers_s[-1]) + 0.5 * max(win_s, 0.0) if np.isfinite(win_s) else None)
+        _style_legend(ax2.legend(loc="center right", fontsize=8))
+    else:
+        ax2.text(0.5, 0.5, "Rolling analysis not available\n(excerpt shorter than the window plus edge guards)",
+                 ha="center", va="center", transform=ax2.transAxes, color="#9fb5d6")
+        ax2.set_xticks([])
+        ax2.set_yticks([])
 
     # C. Cycle waveform overlay
     ax3 = fig.add_subplot(gs[1, 0])
-    _style_ax(ax3, "Cycle waveform consistency", "Normalized cycle phase", "Vibrato component (cents)")
-    if result.cycle_waveforms.size > 0:
-        phase = np.linspace(0.0, 1.0, result.cycle_waveforms.shape[1])
-        max_cycles_to_plot = min(20, result.cycle_waveforms.shape[0])
-        for i in range(max_cycles_to_plot):
-            ax3.plot(phase, result.cycle_waveforms[i], color="#60a5fa", alpha=0.23, linewidth=1.0)
-        template_raw = np.nanmedian(result.cycle_waveforms, axis=0)
-        ax3.plot(phase, template_raw, color="#ffffff", linewidth=2.4, label="Median shape")
-        leg = ax3.legend(loc="best", fontsize=8)
-        if leg:
-            leg.get_frame().set_facecolor("#0d1d31")
-            leg.get_frame().set_edgecolor("#3a638d")
-            for txt in leg.get_texts():
-                txt.set_color("#edf4ff")
+    n_total = int(result.cycle_waveforms.shape[0]) if result.cycle_waveforms.size > 0 else 0
+    n_show = min(20, n_total)
+    cyc_title = "Cycle waveform consistency"
+    if n_total:
+        cyc_title += f" ({n_show} of {n_total} cycles drawn)" if n_show < n_total else f" ({n_total} cycles)"
+    _style_ax(ax3, cyc_title, "Cycle phase (fraction of period; 0 = crest of the fundamental)",
+              "De-drifted F0 (cents re. cycle mean)")
+    if n_total:
+        n_points = result.cycle_waveforms.shape[1]
+        phase = _cycle_phase_axis(n_points)
+        centred = result.cycle_waveforms - np.mean(result.cycle_waveforms, axis=1, keepdims=True)
+        for i in range(n_show):
+            ax3.plot(phase, centred[i], color="#7dd3fc", alpha=0.55, linewidth=0.9,
+                     label="Individual cycles" if i == 0 else None)
+        if result.model_cycle_cents.size == n_points:
+            ax3.plot(phase, result.model_cycle_cents, color="#ffffff", linewidth=2.4,
+                     label=f"Mean cycle (harmonics 1-{int(result.harmonics_used)})")
+        else:
+            ax3.plot(phase, np.nanmedian(centred, axis=0), color="#ffffff", linewidth=2.4, label="Median cycle")
+        a1 = _finite_or_nan(result.fundamental_amplitude_cents)
+        if np.isfinite(a1) and result.model_cycle_cents.size == n_points:
+            ax3.plot(phase, a1 * np.cos(2.0 * np.pi * phase), color="#ffb703", linewidth=1.4, linestyle="--",
+                     label="Fundamental only (sinusoid)")
+        ax3.set_xlim(0.0, 1.0)
+        y_lo, y_hi = ax3.get_ylim()
+        ax3.set_ylim(y_lo, y_hi + 0.16 * (y_hi - y_lo))   # room for the legend
+        _style_legend(ax3.legend(loc="upper center", fontsize=8, ncol=3))
     else:
-        ax3.text(0.5, 0.5, "Cycle waveforms not available", ha="center", va="center", transform=ax3.transAxes, color="#9fb5d6")
+        ax3.text(0.5, 0.5, "Cycle waveforms not available\n(too few complete cycles away from the excerpt edges)",
+                 ha="center", va="center", transform=ax3.transAxes, color="#9fb5d6")
+        ax3.set_yticks([])
 
     # D. Summary text
     ax4 = fig.add_subplot(gs[1, 1])
     ax4.set_facecolor("#0a1728")
     ax4.axis("off")
-    _add_card(fig, ax4)
+
+    def _signed(value: Any, fmt: str = "+.1f") -> str:
+        return _fmt(value, fmt)
+
+    if np.isfinite(_finite_or_nan(result.second_mod_freq_hz)):
+        second_line = (f"Second component: {_fmt(result.second_mod_freq_hz, '.2f')} Hz, "
+                       f"power ratio {_fmt(result.second_to_dominant_power_ratio, '.3f')}")
+    elif np.isfinite(_finite_or_nan(result.second_to_dominant_power_ratio)):
+        second_line = "Second component: none above the window leakage level"
+    else:
+        second_line = "Second component: not searchable (excerpt too short)"
 
     lines = [
-        f"Shape label: {result.shape_label}",
-        f"Reliability: {result.reliability_label}",
-        "",
-        f"Dominant modulation frequency: {_fmt(result.dominant_mod_freq_hz, '.2f')} Hz",
-        f"Dominant bin fraction: {_fmt(result.dominant_power_fraction, '.3f')}",
-        f"Dominant band fraction: {_fmt(result.dominant_band_power_fraction, '.3f')}",
-        f"Dominant-vs-second purity ratio: {_fmt(result.dominant_vs_second_purity_ratio, '.3f')}",
-        f"Spectral entropy: {_fmt(result.modulation_spectral_entropy, '.3f')}",
-        f"Waveform similarity: {_fmt(result.waveform_similarity_mean, '.3f')}",
-        f"Sine-template fit: r={_fmt(result.sine_template_correlation, '.3f')}, NRMSE={_fmt(result.sine_template_nrmse, '.3f')}",
-        f"Shape cycles used: {result.n_shape_cycles}",
-        "",
-        f"Positive/negative asymmetry: {_fmt(result.pos_neg_asymmetry_percent, '.1f')} %",
-        f"Crest/trough asymmetry: {_fmt(result.crest_trough_asymmetry_percent, '.1f')} %",
-        f"Rise/fall slope asymmetry: {_fmt(result.slope_rise_fall_asymmetry_percent, '.1f')} %",
-        f"Half-range: {_fmt(result.modulation_half_range_cents, '.1f')} ¢",
-        "",
-        "Interpretation note:",
-        "This describes modulation shape and sinusoidal purity, not the entire vibrato regularity construct.",
+        ("h", f"Shape label: {result.shape_label}"),
+        ("t", f"Reliability: {result.reliability_label}"),
+        ("s", ""),
+        ("t", f"Dominant modulation frequency: {_fmt(result.dominant_mod_freq_hz, '.2f')} Hz"),
+        ("t", f"Dominant band power fraction: {_fmt(result.dominant_band_power_fraction, '.3f')}"),
+        ("t", second_line),
+        ("t", f"Spectral entropy: {_fmt(result.modulation_spectral_entropy, '.3f')}   "
+              f"bandwidth: {_fmt(result.modulation_spectral_bandwidth_hz, '.2f')} Hz"),
+        ("s", ""),
+        ("t", f"Cycles used: {result.n_shape_cycles}   leave-one-out similarity r = {_fmt(result.waveform_similarity_mean, '.3f')}"),
+        ("t", f"Fundamental amplitude: {_fmt(result.fundamental_amplitude_cents, '.1f')} cents   "
+              f"half-range (5-95 %): {_fmt(result.modulation_half_range_cents, '.1f')} cents"),
+        ("t", f"Harmonics (amplitude re. fundamental): H2 {_fmt(result.harmonic2_amplitude_ratio, '.3f')}, "
+              f"H3 {_fmt(result.harmonic3_amplitude_ratio, '.3f')}"),
+        ("t", f"Harmonic distortion: {_fmt(result.harmonic_distortion_thd, '.3f')} "
+              f"(noise floor {_fmt(result.harmonic_distortion_noise_floor, '.3f')})"),
+        ("t", f"Sine-template fit: r = {_fmt(result.sine_template_correlation, '.3f')}, NRMSE = {_fmt(result.sine_template_nrmse, '.3f')}"),
+        ("s", ""),
+        ("t", f"Crest/trough asymmetry: {_signed(result.crest_trough_asymmetry_percent)} %  (+ = larger upward excursion)"),
+        ("t", f"Above/below-mean asymmetry: {_signed(result.pos_neg_asymmetry_percent)} %  (+ = higher, shorter upper part)"),
+        ("t", f"Rise fraction (10-90 % rise / rise + fall): {_fmt(result.rise_fraction, '.3f')}  (0.5 = symmetric)"),
+        ("t", f"Rise/fall slope asymmetry: {_signed(result.slope_rise_fall_asymmetry_percent)} %  (+ = faster rise)"),
+        ("s", ""),
+        ("n", str(result.notes[0]) if getattr(result, "notes", None) else ""),
+        ("n", "This describes modulation shape and sinusoidal purity, not the entire vibrato regularity construct."),
     ]
 
-    y = 0.96
-    for line in lines:
-        size = 11 if line.endswith(":") or line.startswith("Shape label") else 9.6
-        weight = "bold" if line.startswith("Shape label") or line.endswith(":") else "normal"
-        ax4.text(0.04, y, line, ha="left", va="top", transform=ax4.transAxes, fontsize=size, color="#edf4ff", fontweight=weight)
-        y -= 0.057 if line else 0.035
+    y = 0.975
+    for kind, line in lines:
+        if kind == "s":
+            y -= 0.026
+            continue
+        if kind == "h":
+            ax4.text(0.0, y, line, ha="left", va="top", transform=ax4.transAxes, fontsize=11.5,
+                     color="#edf4ff", fontweight="bold")
+            y -= 0.058
+            continue
+        if not line:
+            continue
+        wrapped = textwrap.wrap(line, width=78) or [""]
+        for part in wrapped:
+            ax4.text(0.0, y, part, ha="left", va="top", transform=ax4.transAxes,
+                     fontsize=9.3, color="#9fb5d6" if kind == "n" else "#edf4ff",
+                     style="italic" if kind == "n" else "normal")
+            y -= 0.047
 
     for ax in [ax1, ax2, ax3]:
-        _add_card(fig, ax)
+        _add_card(fig, ax, pad_y=0.034, pad_bottom=0.060, pad_left=0.050)
+    _add_card(fig, ax4, pad_y=0.034, pad_bottom=0.060, pad_left=0.050)
 
     if save_path:
-        fig.savefig(save_path, dpi=300, bbox_inches="tight", facecolor=fig.get_facecolor(), edgecolor="none")
+        fig.savefig(save_path, dpi=300, facecolor=fig.get_facecolor(), edgecolor="none")
     if show_figure:
         plt.show()
     else:

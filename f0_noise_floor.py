@@ -4,9 +4,10 @@ Author: Tiago Lima Bicalho Cruz
 
 Desktop implementation of the diagnostic introduced in VibratoScope Web 0.9.9.
 The F0 contour (cents, native tracker frame rate) is high-pass filtered above
-50 Hz (25 Hz when the frame rate is below 125 Hz) with two forward-backward
-passes of a second-order Butterworth section. This band excludes the vibrato
-fundamental and its first harmonics (5 x 9 Hz = 45 Hz) and contains mainly
+50 Hz (35 Hz when the frame rate is between 90 and 125 Hz, 25 Hz below 90 Hz)
+with two forward-backward passes of a second-order Butterworth section. This
+band excludes the vibrato fundamental and its first harmonics (5 x 9 Hz =
+45 Hz; at the lower cutoffs only the first three or two) and contains mainly
 frame-to-frame measurement noise. The robust standard deviation of the
 residual (1.4826 x MAD) is corrected for the fraction of the white-noise
 bandwidth that the filter passes, giving the broadband noise SD in cents.
@@ -16,6 +17,13 @@ jitter-type measures and Core FM respond to that ratio. Levels: low below
 2.5 %, moderate from 2.5 % to 6 %, high from 6 %. These thresholds come
 from the web 0.9.9 implementation; they are descriptive and have not been
 validated against perceptual or physiological criteria.
+
+Limitation: the correction assumes that the frame noise is white. Trackers
+whose analysis windows overlap give correlated frame noise, which has less
+power in the high band; the broadband SD is then underestimated (by a factor
+of 2 to 3.5 for noise averaged over 2 to 5 frames). The value is therefore a
+lower bound of the tracker noise. Regions are pooled as the root of the
+sample-weighted mean variance (2.2.0; a weighted mean of SDs until 2.1.1).
 """
 
 from __future__ import annotations
@@ -51,7 +59,9 @@ def _pass_fraction(b, a, n=4000) -> float:
 
 def tracker_noise_floor(cents: Sequence[float], fs: float) -> Dict[str, float]:
     """Noise SD (cents) of one contiguous F0 track sampled at ``fs`` Hz."""
-    cutoff = 50.0 if fs >= 2.5 * 50.0 else 25.0
+    # 2.2.0: 35 Hz for frame rates of 90-125 Hz (25 Hz until 2.1.1), so that
+    # the third to fifth harmonics of a fast vibrato are not counted as noise.
+    cutoff = 50.0 if fs >= 2.5 * 50.0 else (35.0 if fs >= 90.0 else 25.0)
     out = {"sigma_cents": np.nan, "cutoff_hz": cutoff, "samples": 0}
     x = np.asarray(cents, dtype=float)
     if not (fs > 2.2 * cutoff):
@@ -108,7 +118,7 @@ def noise_floor_for_regions(times, f0_hz, regions: Optional[Iterable[Tuple[float
     if not sig:
         result["F0NoiseFloor_Cutoff_Hz"] = cutoff
         return result
-    sigma = float(np.average(sig, weights=wts))
+    sigma = float(np.sqrt(np.average(np.square(sig), weights=wts)))
     ratio = (100.0 * sigma / mean_half_extent_cents
              if np.isfinite(mean_half_extent_cents) and mean_half_extent_cents > 0 else np.nan)
     if not np.isfinite(ratio):

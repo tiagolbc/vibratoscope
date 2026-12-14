@@ -106,6 +106,7 @@ from cycle_model import (
     full_cycle_measurements,
     summarize_full_cycles,
     shape_codebook,
+    full_cycle_jitter_metrics,
 )
 from f0_noise_floor import noise_floor_for_regions
 from web_corefm import compute_web_corefm
@@ -147,6 +148,7 @@ from research_profile import (
 from vibrato_modulation_shape import (
     analyze_modulation_shape_from_dynamics,
     modulation_shape_result_to_dict,
+    modulation_shape_empty_dict,
     modulation_shape_spectrum_to_dataframe,
     modulation_shape_rolling_to_dataframe,
     modulation_shape_waveforms_to_dataframe,
@@ -4186,7 +4188,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         threshold = float(self.analysis_options.get("outlier_threshold", 5.0))
 
         original_pitch = np.asarray(pitch_hz, dtype=float)
-        pitch_hz = filter_pitch_outliers(original_pitch, threshold=threshold)
+        pitch_hz = filter_pitch_outliers(original_pitch, threshold=threshold, times=times)
 
         # If the local environment/filtering removes almost all valid Praat
         # points, keep the raw extracted pitch instead of killing the analysis.
@@ -4238,9 +4240,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             m = int(float(self.sampen_m.get()))
             r = float(self.sampen_r.get())
             value = sample_entropy(norm, m=m, r=r, distance=self.sampen_distance.get())
-            print(f"[DEBUG SampEn] {label}: {value:.6f}")
             return value
-        print(f"[DEBUG SampEn] {label}: series too short or flat")
         return np.nan
 
     def _default_regularity_summary(self):
@@ -4402,22 +4402,33 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         for t_start, t_end in sorted(selected_regions, key=lambda x: x[0]):
             mask = (times >= t_start) & (times <= t_end) & np.isfinite(times) & np.isfinite(values)
             if np.sum(mask) < 2:
+                cursor = float(cursor + (float(t_end) - float(t_start)))
                 continue
             t_seg = times[mask]
             v_seg = values[mask]
             order = np.argsort(t_seg)
             t_seg = t_seg[order]
             v_seg = v_seg[order]
-            t_seg = t_seg - t_seg[0] + cursor
+            t_seg = t_seg - float(t_start) + cursor
             out_t.append(t_seg)
             out_v.append(v_seg)
             dt = np.nanmedian(np.diff(t_seg)) if len(t_seg) > 1 else gap
             if not np.isfinite(dt) or dt <= 0:
                 dt = gap
-            cursor = float(t_seg[-1] + dt)
+            cursor = float(cursor + (float(t_end) - float(t_start)))
         if not out_t:
             return np.array([], dtype=float), np.array([], dtype=float)
         return np.concatenate(out_t), np.concatenate(out_v)
+
+    def _selected_region_time_offset(self, times, values, selected_regions):
+        """Audio time (s, from the first sample of the selected audio) of time 0
+        of the track returned by _extract_selected_region_track (2.2.0)."""
+        if selected_regions:
+            return 0.0
+        times = np.asarray(times, dtype=float)
+        values = np.asarray(values, dtype=float)
+        valid = np.isfinite(times) & np.isfinite(values)
+        return float(times[valid][0]) if np.any(valid) else 0.0
 
     def _extract_selected_audio_signal(self, audio_data, sr, selected_regions):
         if audio_data is None or sr is None:
@@ -4462,11 +4473,9 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         summary_data["HalfCycle_SD_Rate_Hz"] = summary_data.get("stdev_rate_unsmoothed", np.nan)
         summary_data["HalfCycle_Median_Rate_Hz"] = summary_data.get("median_rate_unsmoothed", np.nan)
         summary_data["HalfCycle_CV_Rate_%"] = summary_data.get("Global_CV_Rate_%", np.nan)
-        gj = summary_data.get("Global_Jitter", np.nan)
-        summary_data["CV_HalfCycleDuration_%"] = 100.0 * gj if np.isfinite(gj) else np.nan
 
         regions = list(getattr(self, "cycle_model_regions", []) or [])
-        summary_data["CycleModel"] = "shape_adaptive (web 0.9.9)" if regions else "detection (2.0.x)"
+        summary_data["CycleModel"] = "lowpass20_chord_midpoint (2.2.0)" if regions else "detection (2.0.x)"
         summary_data["CycleModel_ShapePreserved_Regions"] = int(sum(1 for r in regions if r.get("preserve_shape")))
         summary_data["CycleModel_Regions"] = int(len(regions))
         summary_data["CycleModel_Rejected_HalfCycles"] = int(sum(int(r.get("n_rejected_half_cycles", 0)) for r in regions))
@@ -4526,7 +4535,10 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         std_rfc = float(np.nanstd(df_region_cycles.get("rfc_cents_per_s", np.nan), ddof=1)) if len(df_region_cycles) > 1 else np.nan
         median_rfc = float(np.nanmedian(df_region_cycles.get("rfc_cents_per_s", np.nan))) if len(df_region_cycles) else np.nan
         mean_cycle_time = float(np.nanmean(df_region_cycles["cycle_time"])) if len(df_region_cycles) else np.nan
-        jitter = float(np.nanstd(df_region_cycles["cycle_time"]) / mean_cycle_time) if np.isfinite(mean_cycle_time) and mean_cycle_time != 0 else np.nan
+        _g = analyze_vibrato(
+            df_region_cycles["cycle_time"].values, df_region_cycles["half_extent_cents"].values,
+            start_times=df_region_cycles["extrema_time_1_s"].values if "extrema_time_1_s" in df_region_cycles else None)
+        jitter = _g.get("jitter", np.nan)
         cv_rate = float((np.nanstd(rate, ddof=1) / np.nanmean(rate)) * 100.0) if len(rate) > 1 and np.nanmean(rate) != 0 else np.nan
         cv_extent = float((np.nanstd(df_region_cycles["half_extent_cents"], ddof=1) / np.nanmean(df_region_cycles["half_extent_cents"])) * 100.0) if len(df_region_cycles) > 1 and np.nanmean(df_region_cycles["half_extent_cents"]) != 0 else np.nan
         avg_f0 = float(np.nanmean(region_pitch_hz)) if region_pitch_hz is not None and np.any(np.isfinite(region_pitch_hz)) else np.nan
@@ -4545,11 +4557,11 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "Avg_RFC_cents_per_s": avg_rfc,
             "StDev_RFC_cents_per_s": std_rfc,
             "Median_RFC_cents_per_s": median_rfc,
-            # 'Jitter' is kept for compatibility with 2.0.x exports. It is the
-            # coefficient of variation of half-cycle durations (a fraction),
-            # not a cycle-to-cycle jitter; see CV_HalfCycleDuration_%.
+            # 2.2.0: 'Jitter' is a cycle-to-cycle jitter of same-kind extrema
+            # (a fraction). The former value (CV of half-cycle durations) is
+            # CV_HalfCycleDuration_%.
             "Jitter": jitter,
-            "CV_HalfCycleDuration_%": 100.0 * jitter if np.isfinite(jitter) else np.nan,
+            "CV_HalfCycleDuration_%": _g.get("cv_cycle_time_percent", np.nan),
             "CV_Rate_%": cv_rate,
             "CV_Extent_%": cv_extent,
             "Avg_F0_Hz": avg_f0,
@@ -6177,7 +6189,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             f"Label: {summary_data.get('Regularity_Label', 'Not available')}",
             f"Reliability: {summary_data.get('Regularity_Reliability', 'not_available')}",
             f"DET: {self._fmt_value(summary_data.get('Regularity_DET', np.nan), '.3f')}",
-            f"L: {self._fmt_value(summary_data.get('Regularity_L', np.nan), '.3f')}",
+            f"L (periods): {self._fmt_value(summary_data.get('Regularity_L', np.nan), '.3f')}",
             f"RR: {self._fmt_value(summary_data.get('Regularity_RR', np.nan), '.3f')}",
         ]
 
@@ -6252,7 +6264,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             f"Label: {str(summary_data.get('Regularity_Label', 'Not available')).replace('_', ' ')}",
             f"Reliability: {str(summary_data.get('Regularity_Reliability', 'not_available')).replace('_', ' ')}",
             f"DET: {self._fmt_value(summary_data.get('Regularity_DET', np.nan), '.3f')}",
-            f"L: {self._fmt_value(summary_data.get('Regularity_L', np.nan), '.3f')}",
+            f"L (periods): {self._fmt_value(summary_data.get('Regularity_L', np.nan), '.3f')}",
             f"RR: {self._fmt_value(summary_data.get('Regularity_RR', np.nan), '.3f')}",
         ]
 
@@ -6526,28 +6538,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         df_profile_phases = pd.DataFrame()
         df_profile_models = pd.DataFrame()
 
-        modulation_shape_summary = {
-            "ModShape_ReliabilityLabel": "not_available",
-            "ModShape_ShapeLabel": "not_run",
-            "ModShape_DominantFrequency_Hz": np.nan,
-            "ModShape_SecondFrequency_Hz": np.nan,
-            "ModShape_DominantBinPowerFraction": np.nan,
-            "ModShape_DominantBandPowerFraction": np.nan,
-            "ModShape_SecondBandPowerFraction": np.nan,
-            "ModShape_DominantVsSecondPurityRatio": np.nan,
-            "ModShape_SpectralEntropy": np.nan,
-            "ModShape_SpectralConcentration": np.nan,
-            "ModShape_WaveformSimilarity": np.nan,
-            "ModShape_SineTemplateCorrelation": np.nan,
-            "ModShape_SineTemplateR2": np.nan,
-            "ModShape_SineTemplateNRMSE": np.nan,
-            "ModShape_ModulationHalfRange_cents": np.nan,
-            "ModShape_PositiveNegativeAsymmetry_%": np.nan,
-            "ModShape_CrestTroughAsymmetry_%": np.nan,
-            "ModShape_RiseFallSlopeAsymmetry_%": np.nan,
-            "ModShape_ShapeCyclesUsed": 0,
-            "ModShape_Notes": "Modulation shape analysis was not run.",
-        }
+        modulation_shape_summary = modulation_shape_empty_dict()
 
         df_modulation_shape = pd.DataFrame([modulation_shape_summary])
         df_modulation_shape_spectrum = pd.DataFrame()
@@ -6600,6 +6591,9 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             selected_regions,
         )
 
+        f0_time_offset_s = self._selected_region_time_offset(
+            pitch_times_source, pitch_values_source, selected_regions)
+
         valid_track = reg_t.size >= 5 and np.sum(np.isfinite(reg_f0) & (reg_f0 > 0)) >= 5
 
         # ------------------------------------------------------------
@@ -6607,9 +6601,14 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         # ------------------------------------------------------------
         if valid_track:
             try:
-                reg_result = analyze_vibrato_regularity(
-                    reg_t,
-                    reg_f0,
+                _rt = np.asarray(pitch_times_source, dtype=float)
+                _rf = np.asarray(pitch_values_source, dtype=float)
+                if selected_regions:
+                    _rm = np.zeros(_rt.shape, dtype=bool)
+                    for _a, _b in selected_regions:
+                        _rm |= (_rt >= _a) & (_rt <= _b)
+                    _rt, _rf = _rt[_rm], _rf[_rm]
+                regularity_kwargs = dict(
                     resample_method=self.analysis_options.get("resample_method", "linear"),
                     resample_fs=100.0,
                     lowpass_cutoff_hz=20.0,
@@ -6627,6 +6626,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                     epsilon_step=0.05,
                     lmin=2,
                 )
+                reg_result = analyze_vibrato_regularity(_rt, _rf, **regularity_kwargs)
 
                 regularity_summary = regularity_result_to_dict(reg_result)
                 df_regularity = pd.DataFrame([regularity_summary])
@@ -6655,6 +6655,10 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         if valid_track:
             try:
                 selected_audio = self._extract_selected_audio_signal(audio_data, sr, selected_regions)
+                # 2.2.0: the F0 track starts at its first valid frame; start
+                # the audio at the same instant so AM and FM share one time axis.
+                if selected_audio is not None and f0_time_offset_s > 0:
+                    selected_audio = selected_audio[max(0, int(round(f0_time_offset_s * sr))):]
 
                 dyn_options = {
                     "resample_fs": 100.0,
@@ -6679,26 +6683,38 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                     options=dyn_options,
                 )
 
-                # 2.1.0: the integrated layer (which yields the published
-                # 2.0.3 Core FM index) is computed from a dynamics run with
-                # the 2.0.3 definitions, so Core FM stays unchanged while the
-                # Dynamics_* outputs use the corrected definitions.
+                # 2.2.0 Core FM definition: "2.2" (default: corrected dynamics and
+                # components, each selected region analysed on its own),
+                # "2.0.3+period_sync" (2.1.x default) or "2.0.3" (published values).
+                # The older switch corefm_2_0_3_compatibility=False also selects "2.2".
+                corefm_definition = str(self.analysis_options.get("corefm_definition", "2.2"))
+                if not bool(self.analysis_options.get("corefm_2_0_3_compatibility", True)):
+                    corefm_definition = "2.2"
                 dyn_result_for_integrated = dyn_result
-                if bool(self.analysis_options.get("corefm_2_0_3_compatibility", True)):
+                reg_result_for_integrated = reg_result
+                if corefm_definition in ("2.0.3", "2.0.3+period_sync"):
                     legacy_options = dict(dyn_options)
                     legacy_options.update(DYNAMICS_2_0_3_COMPATIBILITY_OPTIONS)
-                    # Core FM definition: "2.0.3+period_sync" (default from
-                    # 2.1.0, adopted by the author after the Core FM
-                    # verification) or "2.0.3" (legacy, published values).
-                    if str(self.analysis_options.get("corefm_definition", "2.0.3+period_sync")) == "2.0.3+period_sync":
-                        legacy_options["period_synchronous_tracks"] = True
+                    legacy_options["period_synchronous_tracks"] = corefm_definition == "2.0.3+period_sync"
                     dyn_result_for_integrated = analyze_vibrato_dynamics(
-                        reg_t,
-                        reg_f0,
-                        audio_signal=selected_audio,
-                        sr=sr,
-                        options=legacy_options,
-                    )
+                        reg_t, reg_f0, audio_signal=selected_audio, sr=sr, options=legacy_options)
+                elif selected_regions and len(selected_regions) > 1:
+                    dyn_result_for_integrated, reg_result_for_integrated = [], []
+                    for region in sorted(selected_regions, key=lambda x: x[0]):
+                        r_t, r_f0 = self._extract_selected_region_track(
+                            pitch_times_source, pitch_values_source, [region])
+                        if r_t.size < 5:
+                            continue
+                        r_audio = self._extract_selected_audio_signal(audio_data, sr, [region])
+                        try:
+                            r_reg = analyze_vibrato_regularity(r_t, r_f0, **regularity_kwargs)
+                        except Exception:
+                            r_reg = None
+                        dyn_result_for_integrated.append(analyze_vibrato_dynamics(
+                            r_t, r_f0, audio_signal=r_audio, sr=sr, options=dyn_options))
+                        reg_result_for_integrated.append(r_reg)
+                    if not dyn_result_for_integrated:
+                        dyn_result_for_integrated, reg_result_for_integrated = dyn_result, reg_result
 
                 dynamics_summary = dynamics_result_to_dict(dyn_result)
                 df_dynamics = pd.DataFrame([dynamics_summary])
@@ -6719,9 +6735,6 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                         save_path=paths["dynamics_png"],
                         show_figure=False,
                     )
-                    print(f"[DEBUG] Dynamics PNG returned: {dyn_png}")
-                    print(f"[DEBUG] Expected dynamics path: {paths['dynamics_png']}")
-                    print(f"[DEBUG] Exists after plot: {os.path.exists(paths['dynamics_png'])}")
                     generated_extra.append(dyn_png)
 
 
@@ -6741,7 +6754,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             try:
                 integrated_result = analyze_integrated_vibrato_regularity(
                     dynamics_result=dyn_result_for_integrated,
-                    regularity_result=reg_result,
+                    regularity_result=reg_result_for_integrated,
                     options={
                         "rolling_window_s": 0.50,
                         "rolling_step_s": 0.10,
@@ -6946,6 +6959,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                     audio_signal=selected_audio,
                     sr=sf_sr,
                     options=sf_options,
+                    time_offset_s=f0_time_offset_s,
                 )
 
                 source_filter_summary = source_filter_amfm_result_to_dict(sf_result)
@@ -9227,6 +9241,14 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 region_stats = self._compute_region_stats(df_region_cycles, region_pitch, t_start, t_end, os.path.basename(file_path))
                 if region_stats is not None:
                     region_stats.update(summarize_full_cycles(region_full_cycles))
+                    if region_stats.get("FullCycle_Windows", 0) >= 2:
+                        _r = np.array([c["rate_hz"] for c in region_full_cycles], dtype=float)
+                        region_stats["HalfCycle_Avg_Rate_Hz"] = region_stats["Avg_Rate_Hz"]
+                        region_stats["HalfCycle_CV_Rate_%"] = region_stats["CV_Rate_%"]
+                        region_stats["Avg_Rate_Hz"] = region_stats["FullCycle_Rate_Hz"]
+                        region_stats["StDev_Rate_Hz"] = region_stats["FullCycle_Rate_SD_Hz"]
+                        region_stats["Median_Rate_Hz"] = float(np.nanmedian(_r))
+                        region_stats["CV_Rate_%"] = region_stats["FullCycle_Rate_CV_percent"]
                     for cp in filtered_params:
                         cp.update({
                             "Region_Num_Cycles": region_stats["Num_Cycles"],
@@ -9322,6 +9344,14 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                                 region_stats = self._compute_region_stats(df_region_cycles, region_pitch, t_start, t_end, os.path.basename(file_path))
                                 if region_stats is not None:
                                     region_stats.update(summarize_full_cycles(region_full_cycles))
+                                    if region_stats.get("FullCycle_Windows", 0) >= 2:
+                                        _r = np.array([c["rate_hz"] for c in region_full_cycles], dtype=float)
+                                        region_stats["HalfCycle_Avg_Rate_Hz"] = region_stats["Avg_Rate_Hz"]
+                                        region_stats["HalfCycle_CV_Rate_%"] = region_stats["CV_Rate_%"]
+                                        region_stats["Avg_Rate_Hz"] = region_stats["FullCycle_Rate_Hz"]
+                                        region_stats["StDev_Rate_Hz"] = region_stats["FullCycle_Rate_SD_Hz"]
+                                        region_stats["Median_Rate_Hz"] = float(np.nanmedian(_r))
+                                        region_stats["CV_Rate_%"] = region_stats["FullCycle_Rate_CV_percent"]
                                     region_stats["Analysis"] = f"Harmonic {harmonic_num}"
                                     region_list.append(region_stats)
                                 all_cycle_params.extend(filtered_params)
@@ -9362,7 +9392,9 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             df_region.to_csv(paths["region_csv"], index=False)
         cycle_times_all = df_detailed["cycle_time"].dropna().values
         cycle_extents_all = df_detailed["half_extent_cents"].dropna().values
-        global_stats = analyze_vibrato(cycle_times_all, cycle_extents_all)
+        global_stats = analyze_vibrato(
+            df_detailed["cycle_time"].values, df_detailed["half_extent_cents"].values,
+            start_times=df_detailed["extrema_time_1_s"].values if "extrema_time_1_s" in df_detailed else None)
         cv_rate, cv_extent = compute_cv(cycle_times_all, cycle_extents_all)
         if not df_smoothed.empty and ('cycle_time', 'mean') in df_smoothed.columns:
             smoothed_cycle_times = df_smoothed[('cycle_time', 'mean')].dropna().values
@@ -9462,6 +9494,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "stdev_rfc_smooth": global_stats_smooth.get("stdev_rfc", np.nan),
             "median_rfc_smooth": global_stats_smooth.get("median_rfc", np.nan),
             "Global_Jitter": global_stats.get("jitter", np.nan),
+            "CV_HalfCycleDuration_%": global_stats.get("cv_cycle_time_percent", np.nan),
             "EdgeGuard_Excluded_HalfCycles": int(getattr(self, "edge_guard_excluded_half_cycles", 0)),
             "Global_CV_Rate_%": cv_rate,
             "Global_CV_Extent_%": cv_extent,
@@ -9618,9 +9651,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                         save_path=paths["vibrato_rate_png"],
                     )
                 )
-                jitter_metrics = compute_jitter_metrics(
-                    df_detailed["cycle_time"].dropna().values * 2.0
-                )
+                jitter_metrics = full_cycle_jitter_metrics(list(getattr(self, "full_cycle_windows", []) or []))
                 final_png = self._generate_final_analysis_figure(
                     df_detailed,
                     df_smoothed,

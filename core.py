@@ -341,13 +341,16 @@ def detect_vibrato_cycles(
     parabolic interpolation estimates the actual extremum time between samples.
     Extent is measured from the requested source at those refined times.
 
-    extremum_model="shape_adaptive" (default since 2.1.0) applies the cycle
-    model of VibratoScope Web 0.9.9 (see cycle_model.py): extrema are
-    relocated on the raw contour with a quartic fit, raw times are used when
-    the complete cycles are asymmetric (median |amplitude or duration
-    asymmetry| > 5 % over >= 8 cycles), and half-cycles crossing an F0 gap
-    longer than 20 ms or with peak level <= trough level are rejected (their
-    extent is returned as NaN so that filter_vibrato_cycles drops them).
+    extremum_model="shape_adaptive" (default) applies the cycle model of
+    cycle_model.py. Since 2.2.0 it has a single definition: every extremum
+    found on the detection contour is timed on the raw contour low-passed at
+    20 Hz (extrapolated chord midpoint) and its level is read on the raw
+    contour at that time. The band-pass detection contour is used only to
+    find and label the extrema, so the 3-9 Hz band no longer smooths the
+    cycle-to-cycle timing, removes the rise/fall asymmetry or adds start/end
+    transients. Half-cycles crossing an F0 gap longer than 20 ms or with
+    peak level <= trough level are rejected (their extent is returned as NaN
+    so that filter_vibrato_cycles drops them).
     extremum_model="detection" reproduces the 2.0.x behaviour.
     """
     times = _as_float_array(times)
@@ -610,9 +613,10 @@ def filter_vibrato_cycles(
         if he < min_half_extent or he > max_half_extent:
             continue
 
-        if np.isfinite(rate):
-            if rate < min_rate_hz or rate > max_rate_hz:
-                continue
+        # 2.2.0: a half-cycle without a defined rate (non-positive or
+        # missing duration) is not a plausible vibrato event.
+        if not np.isfinite(rate) or rate < min_rate_hz or rate > max_rate_hz:
+            continue
 
         filtered.append(cp)
 
@@ -680,11 +684,15 @@ def exclude_edge_half_cycles(cycle_params, contour_times, contour_values, guard_
 
 def compute_jitter_metrics(periods):
     """
-    Classic perturbation descriptors kept for compatibility.
+    Classic period-perturbation descriptors (local, absolute, RAP, PPQ5, DDP).
 
-    Note:
-        In VibratoScope 2.0 these should be interpreted as descriptors of cycle-time
-        perturbation, not as the main vibrato metrics.
+    ``periods`` must be a series of consecutive complete-cycle periods
+    measured between same-kind extrema. Do not pass doubled half-cycle
+    durations: when rise and fall durations differ they alternate, and a
+    perfectly periodic vibrato then shows tens of percent of "jitter"
+    (audit 2.2.0). For the cycle tables of this program use
+    :func:`cycle_model.full_cycle_jitter_metrics`, which also restricts the
+    differences to neighbouring cycles.
     """
     periods = _as_float_array(periods)
     periods = periods[np.isfinite(periods) & (periods > 0)]
@@ -749,15 +757,58 @@ def compute_jitter_metrics(periods):
     }
 
 
+def _sample_sd(x):
+    """Sample standard deviation (ddof = 1) of the finite values; NaN below two values."""
+    x = _as_float_array(x)
+    x = x[np.isfinite(x)]
+    return float(np.std(x, ddof=1)) if x.size >= 2 else np.nan
+
+
+def half_cycle_duration_jitter(cycle_times, start_times=None):
+    """Local jitter of half-cycle durations between same-direction neighbours.
+
+    mean |T[i] - T[i-2]| / mean T, as a fraction. Half-cycle i - 2 is the
+    previous half-cycle of the same direction (rise with rise, fall with
+    fall), so unequal rise and fall durations of a periodic vibrato do not
+    count as jitter. When ``start_times`` (start of each half-cycle, s) is
+    given, only triplets of contiguous half-cycles are used.
+    """
+    T = _as_float_array(cycle_times)
+    n = T.size
+    if n < 3:
+        return np.nan
+    ok = np.isfinite(T) & (T > 0)
+    use = ok[2:] & ok[1:-1] & ok[:-2]
+    if start_times is not None:
+        st = _as_float_array(start_times)
+        if st.size == n:
+            tol = 1e-6
+            joined = np.abs(st[1:] - (st[:-1] + T[:-1])) <= tol
+            use &= joined[1:] & joined[:-1]
+    if not np.any(use) or not np.any(ok):
+        return np.nan
+    d = np.abs(T[2:] - T[:-2])[use]
+    mean_t = float(np.mean(T[ok]))
+    return float(np.mean(d) / mean_t) if mean_t > 0 else np.nan
+
+
 def compute_cv(cycle_times, cycle_extents):
     """
-    Compute coefficient of variation for vibrato rate and half-extent.
+    Coefficient of variation (%, sample SD) of half-cycle rate and half-extent.
+
+    The rate is 1 / (2 x half-cycle duration); its CV includes the
+    alternation of rise and fall durations of an asymmetric vibrato, so it
+    is a half-cycle descriptor, not the cycle-rate CV (see
+    cycle_model.summarize_full_cycles). When both arrays have the same
+    length, the same half-cycles are used for both values (2.2.0).
     """
     cycle_times = _as_float_array(cycle_times)
     cycle_extents = _as_float_array(cycle_extents)
 
     valid_times = np.isfinite(cycle_times) & (cycle_times > 0)
     valid_extents = np.isfinite(cycle_extents) & (cycle_extents > 0)
+    if cycle_times.size == cycle_extents.size:
+        valid_times = valid_extents = valid_times & valid_extents
 
     if np.sum(valid_times) < 2 or np.sum(valid_extents) < 2:
         return np.nan, np.nan
@@ -779,16 +830,30 @@ def compute_cv(cycle_times, cycle_extents):
     return cv_rate, cv_extent
 
 
-def analyze_vibrato(cycle_times, cycle_extents):
+def analyze_vibrato(cycle_times, cycle_extents, start_times=None):
     """
-    Global descriptive statistics for a vibrato segment.
+    Global descriptive statistics of the half-cycles of a vibrato segment.
+
+    2.2.0: standard deviations are sample values (ddof = 1), as in
+    :func:`compute_cv`, so SD / mean equals the reported CV. ``jitter`` is a
+    cycle-to-cycle measure (see :func:`half_cycle_duration_jitter`, a
+    fraction; ``jitter_percent`` is the same in percent). The value that
+    2.0.x-2.1.x returned as ``jitter`` was the coefficient of variation of
+    the half-cycle durations; it is returned as ``cv_cycle_time_percent``
+    (percent, sample SD).
     """
     cycle_times = _as_float_array(cycle_times)
     cycle_extents = _as_float_array(cycle_extents)
+    if start_times is not None:
+        start_times = _as_float_array(start_times)
+        if start_times.size != cycle_times.size:
+            start_times = None
 
     valid = np.isfinite(cycle_times) & (cycle_times > 0) & np.isfinite(cycle_extents)
     cycle_times = cycle_times[valid]
     cycle_extents = cycle_extents[valid]
+    if start_times is not None:
+        start_times = start_times[valid]
 
     if len(cycle_times) == 0 or len(cycle_extents) == 0:
         return {
@@ -799,6 +864,8 @@ def analyze_vibrato(cycle_times, cycle_extents):
             "stdev_extent": np.nan,
             "median_extent": np.nan,
             "jitter": np.nan,
+            "jitter_percent": np.nan,
+            "cv_cycle_time_percent": np.nan,
             "mean_rfc": np.nan,
             "stdev_rfc": np.nan,
             "median_rfc": np.nan
@@ -807,21 +874,24 @@ def analyze_vibrato(cycle_times, cycle_extents):
     vibrato_rates = 1.0 / (2.0 * cycle_times)
     rfc = (2.0 * cycle_extents) / cycle_times
 
-    mean_cycle_time = np.nanmean(cycle_times)
-    jitter = np.nan
-    if np.isfinite(mean_cycle_time) and mean_cycle_time != 0:
-        jitter = np.nanstd(cycle_times) / mean_cycle_time
+    mean_cycle_time = float(np.mean(cycle_times))
+    sd_cycle_time = _sample_sd(cycle_times)
+    cv_cycle_time = (100.0 * sd_cycle_time / mean_cycle_time
+                     if np.isfinite(sd_cycle_time) and mean_cycle_time > 0 else np.nan)
+    jitter = half_cycle_duration_jitter(cycle_times, start_times)
 
     return {
         "mean_rate": np.nanmean(vibrato_rates),
-        "stdev_rate": np.nanstd(vibrato_rates),
+        "stdev_rate": _sample_sd(vibrato_rates),
         "median_rate": np.nanmedian(vibrato_rates),
         "mean_extent": np.nanmean(cycle_extents),
-        "stdev_extent": np.nanstd(cycle_extents),
+        "stdev_extent": _sample_sd(cycle_extents),
         "median_extent": np.nanmedian(cycle_extents),
         "jitter": jitter,
+        "jitter_percent": 100.0 * jitter if np.isfinite(jitter) else np.nan,
+        "cv_cycle_time_percent": cv_cycle_time,
         "mean_rfc": np.nanmean(rfc),
-        "stdev_rfc": np.nanstd(rfc),
+        "stdev_rfc": _sample_sd(rfc),
         "median_rfc": np.nanmedian(rfc)
     }
 
