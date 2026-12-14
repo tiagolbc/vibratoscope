@@ -4472,7 +4472,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         perfectly periodic contour. The complete-cycle rate (reciprocal
         duration between same-kind extrema) is unbiased for periodic shapes.
         The half-cycle values remain available as HalfCycle_* fields, and
-        analysis_options['primary_rate_definition'] = 'half_cycle' restores
+        analysis_options['primary_rate_definition'] = 'full_cycle' (2.1.x) or 'half_cycle' restores
         the 2.0.x primary fields.
         """
         full = list(getattr(self, "full_cycle_windows", []) or [])
@@ -4496,12 +4496,16 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         summary_data["CycleModel_Rejected_HalfCycles"] = int(sum(int(r.get("n_rejected_half_cycles", 0)) for r in regions))
         summary_data["CycleModel_Split_Extrema"] = int(sum(int(r.get("n_split_extrema", 0)) for r in regions))
 
-        primary = str(analysis_options.get("primary_rate_definition", "full_cycle")).strip().lower()
+        # 2.2.0: the primary rate is the reciprocal of the mean period of the
+        # complete cycles ("mean_period", cycles per second). The mean of the
+        # per-cycle rates ("full_cycle", primary in 2.1.x) exceeds it by about
+        # the squared CV when the periods vary; it stays in FullCycle_Rate_Hz.
+        primary = str(analysis_options.get("primary_rate_definition", "mean_period")).strip().lower()
         summary_data["PrimaryRateDefinition"] = primary
-        if primary == "full_cycle" and fc.get("FullCycle_Windows", 0) >= 2:
+        if primary in ("full_cycle", "mean_period") and fc.get("FullCycle_Windows", 0) >= 2:
             rates = np.array([c["rate_hz"] for c in full], dtype=float)
             rates = rates[np.isfinite(rates)]
-            summary_data["mean_rate_unsmoothed"] = fc["FullCycle_Rate_Hz"]
+            summary_data["mean_rate_unsmoothed"] = fc["FullCycle_Rate_FromMeanPeriod_Hz"] if primary == "mean_period" else fc["FullCycle_Rate_Hz"]
             summary_data["stdev_rate_unsmoothed"] = fc["FullCycle_Rate_SD_Hz"]
             summary_data["median_rate_unsmoothed"] = float(np.median(rates)) if rates.size else np.nan
             summary_data["Global_CV_Rate_%"] = fc["FullCycle_Rate_CV_percent"]
@@ -9290,7 +9294,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                         _r = np.array([c["rate_hz"] for c in region_full_cycles], dtype=float)
                         region_stats["HalfCycle_Avg_Rate_Hz"] = region_stats["Avg_Rate_Hz"]
                         region_stats["HalfCycle_CV_Rate_%"] = region_stats["CV_Rate_%"]
-                        region_stats["Avg_Rate_Hz"] = region_stats["FullCycle_Rate_Hz"]
+                        region_stats["Avg_Rate_Hz"] = (region_stats["FullCycle_Rate_FromMeanPeriod_Hz"] if str(analysis_options.get("primary_rate_definition", "mean_period")).strip().lower() == "mean_period" else region_stats["FullCycle_Rate_Hz"])
                         region_stats["StDev_Rate_Hz"] = region_stats["FullCycle_Rate_SD_Hz"]
                         region_stats["Median_Rate_Hz"] = float(np.nanmedian(_r))
                         region_stats["CV_Rate_%"] = region_stats["FullCycle_Rate_CV_percent"]
@@ -9393,7 +9397,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                                         _r = np.array([c["rate_hz"] for c in region_full_cycles], dtype=float)
                                         region_stats["HalfCycle_Avg_Rate_Hz"] = region_stats["Avg_Rate_Hz"]
                                         region_stats["HalfCycle_CV_Rate_%"] = region_stats["CV_Rate_%"]
-                                        region_stats["Avg_Rate_Hz"] = region_stats["FullCycle_Rate_Hz"]
+                                        region_stats["Avg_Rate_Hz"] = (region_stats["FullCycle_Rate_FromMeanPeriod_Hz"] if str(analysis_options.get("primary_rate_definition", "mean_period")).strip().lower() == "mean_period" else region_stats["FullCycle_Rate_Hz"])
                                         region_stats["StDev_Rate_Hz"] = region_stats["FullCycle_Rate_SD_Hz"]
                                         region_stats["Median_Rate_Hz"] = float(np.nanmedian(_r))
                                         region_stats["CV_Rate_%"] = region_stats["FullCycle_Rate_CV_percent"]
