@@ -17,17 +17,20 @@ The corrections were made in place. Names of exported values are kept; several v
 - **Modulation shape.** A 20 % second harmonic is measured as a power ratio of 0.040 at any vibrato rate from 4.5 to 8 Hz (2.1.1: 0.033 at 5.5 Hz, 0.006 at 7.4 Hz). Asymmetries are signed. Noise is no longer labelled as a shape.
 - **Source-filter AM/FM.** Harmonics are demodulated along h x F0, so frequency modulation alone no longer appears as amplitude modulation. Coupling is evaluated at once and at twice the vibrato rate. The explained variance is a variance fraction.
 - **Research Profile.** Cycle-to-cycle variability is tested before envelope shape, so an irregular vibrato is no longer labelled "steady plateau". Counts are full cycles.
+- **Primary rate.** The primary rate is the reciprocal of the mean period of the complete cycles. The mean of the per-cycle rates, primary in 2.1.x, rises when the periods vary (+0.13 Hz at 20 % cycle-to-cycle period jitter); it stays in `FullCycle_Rate_Hz`, and `primary_rate_definition = "full_cycle"` restores it. Both are equal within 0.001 Hz for regular vibrato.
 - **Figures.** The report figures were redrawn: axes follow the data, units are stated, titles do not overlap, and edges affected by filters are masked.
 
 ## Values that change
 
 Primary rate and half-extent; jitter, shimmer and CV of cycles; `Regularity_*`; `Integrated_*` (Core FM); `CoreFM_Web099`; `Dynamics_*`; `ModShape_*`; `SFAMFM_*`; `Research_*`.
 
-New output: `FullCycle_Rate_FromMeanPeriod_Hz`, the reciprocal of the mean period. The primary rate remains the mean of the per-cycle rates.
+## New experimental output
+
+Cycle-to-cycle periodicity (`Periodicity_*`, Research Mode only): how well each vibrato cycle repeats the one before it, on a scale of 0 to 100, with the loss divided without weights into a rate part, an extent part and a shape-and-noise part. A perfect vibrato of any rate, extent, shape or duration scores 100; cycle-to-cycle period jitter of 5 / 10 / 20 % scores 98 / 92 / 77. It is experimental, replaces no other value and has not been validated against listener judgements. Its sensitivity to extent variability is low by construction (40 % variability costs about 5 points).
 
 ## Benchmark of the published measurements
 
-The 172 measurements of the 2.1.1 benchmark (27 synthetic vowels and 16 singing excerpts, four estimators) were repeated. On the synthetic vowels the median absolute errors are unchanged within 0.001 Hz and 0.07 cents. On the singing excerpts the half-extent is closer to an independent estimate taken from the same F0 contour (median absolute difference: Praat 10.1 -> 3.1 cents, pYIN 3.3 -> 2.2, HPS 6.6 -> 1.7, REAPER 10.1 -> 3.3). The rate differs from 2.1.1 by a median of 0.03 to 0.05 Hz, which is within the difference between two independent rate estimates of the same contour.
+The 172 measurements of the 2.1.1 benchmark (27 synthetic vowels and 16 singing excerpts, four estimators) were repeated. On the synthetic vowels the median absolute rate error falls from 0.003-0.005 Hz to 0.002-0.003 Hz and the largest rate error from 0.27 to 0.03 Hz; the half-extent errors are unchanged within 0.07 cents. On the singing excerpts the half-extent is closer to an independent estimate taken from the same F0 contour (median absolute difference: Praat 10.1 -> 3.1 cents, pYIN 3.3 -> 2.2, HPS 6.6 -> 1.7, REAPER 10.1 -> 3.3). The median absolute difference of the rate from the singing reference falls for Praat (0.041 -> 0.025 Hz), pYIN (0.046 -> 0.029) and HPS (0.074 -> 0.037) and rises for REAPER (0.027 -> 0.050).
 
 ## Known limits
 
@@ -43,4 +46,5 @@ python tests/audit_2_2_dynamics.py            # 24 checks
 python tests/audit_2_2_corefm.py              # 21 checks
 python tests/audit_2_2_modulation_shape.py    # 15 checks
 python tests/audit_2_2_amfm_profile.py        # 20 checks
+python tests/audit_2_2_periodicity.py         # 12 checks
 ```

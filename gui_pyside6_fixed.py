@@ -110,6 +110,32 @@ from cycle_model import (
 )
 from f0_noise_floor import noise_floor_for_regions
 from web_corefm import compute_web_corefm
+# Experimental (2.2.0): cycle-to-cycle periodicity. Optional; a failure here
+# must never break the analysis.
+try:
+    from vibrato_periodicity import (
+        analyze_periodicity,
+        combine_periodicity_summaries,
+        periodicity_empty_dict,
+        periodicity_result_to_dict,
+        plot_periodicity_panel,
+    )
+except Exception as _periodicity_import_error:  # pragma: no cover
+    print(f"[WARN] Experimental periodicity module unavailable: {_periodicity_import_error}")
+    analyze_periodicity = None
+
+    def periodicity_empty_dict(status="not_computed"):
+        return {
+            "Periodicity_ExperimentalNote": "Experimental: cycle-to-cycle periodicity; module unavailable.",
+            "Periodicity_Index_0_100": np.nan, "Periodicity_S": np.nan,
+            "Periodicity_Loss_Rate": np.nan, "Periodicity_Loss_Extent": np.nan,
+            "Periodicity_Loss_ShapeNoise": np.nan, "Periodicity_Pairs": np.nan,
+            "Periodicity_Cycles": np.nan, "Periodicity_Coverage": np.nan,
+            "Periodicity_Runs": np.nan, "Periodicity_AnalysableSpan_s": np.nan,
+            "Periodicity_RateTrend_pct_per_s": np.nan, "Periodicity_ExtentTrend_pct_per_s": np.nan,
+            "Periodicity_Status": "module_unavailable",
+            "Periodicity_DefinitionsVersion": "experimental-2.2.0",
+        }
 from audio_recorder import AudioRecorder
 
 from regularity import (
@@ -3792,6 +3818,10 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "regularity_csv": os.path.join(save_dir, f"{base_name}_regularity_metrics.csv"),
 
             "dynamics_csv": os.path.join(save_dir, f"{base_name}_dynamics_metrics.csv"),
+
+            # Experimental (2.2.0): cycle-to-cycle periodicity.
+            "periodicity_csv": os.path.join(save_dir, f"{base_name}_periodicity.csv"),
+            "periodicity_png": os.path.join(save_dir, f"{base_name}_periodicity.png"),
             "dynamics_phases_csv": os.path.join(save_dir, f"{base_name}_dynamics_phases.csv"),
             "dynamics_series_csv": os.path.join(save_dir, f"{base_name}_dynamics_series.csv"),
 
@@ -4687,6 +4717,10 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "CoreFM_Web099_RegionsScored": summary_data.get("CoreFM_Web099_RegionsScored", 0),
             "CoreFM_Web099_Note": summary_data.get("CoreFM_Web099_Note", ''),
             "CoreFM_Web099_DefinitionsVersion": summary_data.get("CoreFM_Web099_DefinitionsVersion", ''),
+            # Experimental (2.2.0): cycle-to-cycle periodicity (Research Mode only).
+            **({} if self.user_mode else {
+                _k: summary_data.get(_k, _v) for _k, _v in periodicity_empty_dict().items()
+            }),
 
             "CV_Rate_Filtered_%": summary_data.get("CV_Rate_Filtered_%", np.nan),
             "CV_Rate_NoFilter_%": summary_data.get("CV_Rate_NoFilter_%", np.nan),
@@ -4890,6 +4924,9 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "CoreFM_Web099_Label",
             "CoreFM_Web099_Note",
             "CoreFM_Web099_DefinitionsVersion",
+            "Periodicity_ExperimentalNote",
+            "Periodicity_Status",
+            "Periodicity_DefinitionsVersion",
             "Integrated_ExtendedVibratoOrganizationLabel",
             "Integrated_ExtendedVibratoOrganizationScoreAdjustmentNote",
             "Integrated_InitialPolarity",
@@ -4932,6 +4969,10 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 row[key] = np.nan
             elif key in keep_short_text:
                 row[key] = value
+
+        if self.user_mode:
+            # The experimental periodicity output is Research Mode only.
+            row = {k: v for k, v in row.items() if not str(k).startswith("Periodicity_")}
 
         return row
 
@@ -6795,6 +6836,46 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
                 df_dynamics.to_csv(paths["dynamics_csv"], index=False)
                 df_dynamics_phases = pd.DataFrame()
                 df_dynamics_series = pd.DataFrame()
+
+        # ------------------------------------------------------------
+        # Experimental (2.2.0): cycle-to-cycle periodicity
+        # ------------------------------------------------------------
+        # Same selected-region F0 track as the dynamics module. Each selected
+        # region is analysed on its own and the regions are combined by number
+        # of cycle pairs (never paired across regions). It changes no other
+        # value; any failure leaves the NaN defaults.
+        self._periodicity_summary_last = periodicity_empty_dict()
+        try:
+            if analyze_periodicity is not None:
+                _per_regions = sorted(selected_regions, key=lambda x: x[0]) if selected_regions else [None]
+                _per_results = []
+                for _region in _per_regions:
+                    _p_t, _p_f0 = self._extract_selected_region_track(
+                        pitch_times_source, pitch_values_source, [_region] if _region is not None else [])
+                    if _p_t.size < 8:
+                        continue
+                    _per_results.append(analyze_periodicity(_p_t, _p_f0, unit="hz"))
+                if _per_results:
+                    periodicity_summary = combine_periodicity_summaries(
+                        [periodicity_result_to_dict(_r) for _r in _per_results])
+                else:
+                    periodicity_summary = periodicity_empty_dict("too_short")
+                self._periodicity_summary_last = periodicity_summary
+                if not self.user_mode:
+                    pd.DataFrame([{"File_Name": os.path.basename(file_path), **periodicity_summary}]).to_csv(
+                        paths["periodicity_csv"], index=False)
+                    if generate_figures and _per_results:
+                        _per_shown = max(_per_results, key=lambda _r: _r.get("pairs", 0))
+                        generated_extra.append(plot_periodicity_panel(
+                            _per_shown,
+                            filename=file_path,
+                            save_path=paths["periodicity_png"],
+                            summary=periodicity_summary,
+                            show_figure=False,
+                        ))
+        except Exception as exc:
+            print(f"[WARN] Experimental periodicity analysis failed: {exc}")
+            traceback.print_exc()
 
         # ------------------------------------------------------------
         # Integrated regularity
@@ -9024,6 +9105,14 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         # Final summary from ROI means
         # ------------------------------------------------------------
         summary_data = self._build_summary_from_roi_means(df_roi_avg, file_path)
+        # Experimental periodicity: combine the ROIs by number of cycle pairs
+        # (mean over all pairs), not by the unweighted mean of ROI values.
+        try:
+            summary_data.update(combine_periodicity_summaries([
+                r.get("summary_data") for r in roi_results if isinstance(r.get("summary_data"), dict)
+            ]))
+        except Exception as exc:
+            print(f"[WARN] Experimental periodicity ROI combination failed: {exc}")
 
         if df_detailed is not None and not df_detailed.empty:
             summary_data["Total_Cycles_All_ROIs"] = int(len(df_detailed))
@@ -9032,6 +9121,15 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
 
         final_base = f"{base_stem}_ALL_ROI_MEAN"
         paths = self._analysis_file_paths(save_dir, final_base)
+
+        try:
+            # Experimental periodicity, pair-weighted over the ROIs (Research Mode only).
+            if not self.user_mode:
+                pd.DataFrame([{"File_Name": os.path.basename(file_path), **{
+                    k: v for k, v in summary_data.items() if str(k).startswith("Periodicity_")
+                }}]).to_csv(paths["periodicity_csv"], index=False)
+        except Exception as exc:
+            print(f"[WARN] Could not save experimental periodicity CSV: {exc}")
 
         # Save final combined CSVs.
         if df_detailed is not None and not df_detailed.empty:
@@ -9619,6 +9717,12 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         summary_data.update(dynamics_summary)
         summary_data.update(integrated_summary)
         summary_data.update(profile_summary)
+        # Experimental (2.2.0): cycle-to-cycle periodicity, NaN defaults when not computed.
+        try:
+            summary_data.update(periodicity_empty_dict())
+            summary_data.update(getattr(self, "_periodicity_summary_last", None) or {})
+        except Exception as exc:
+            print(f"[WARN] Experimental periodicity summary failed: {exc}")
 
         # Optional Modulation Shape summary
         # The dictionary modulation_shape_summary exists only inside
@@ -10980,6 +11084,14 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             duration_s = np.nan
         quick_row = self._make_quick_summary_row(self.summary_data, self.df_detailed, self.file_path, duration_s)
         pd.DataFrame([quick_row]).to_csv(paths["quick_csv"], index=False)
+        try:
+            # Experimental periodicity (Research Mode only).
+            _per_row = {k: v for k, v in (self.summary_data or {}).items() if str(k).startswith("Periodicity_")}
+            if _per_row and not self.user_mode:
+                pd.DataFrame([{"File_Name": os.path.basename(self.file_path or ""), **_per_row}]).to_csv(
+                    paths["periodicity_csv"], index=False)
+        except Exception as exc:
+            print(f"[WARN] Could not save experimental periodicity CSV: {exc}")
         for src in self.generated_figures:
             if isinstance(src, str) and os.path.exists(src):
                 dst = os.path.join(save_dir, os.path.basename(src))

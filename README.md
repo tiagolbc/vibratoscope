@@ -68,7 +68,7 @@ Values from 2.0.x and 2.1.0 are not interchangeable for the half-extent of asymm
 
 ## Validation
 
-Seven reproducible regression suites are included:
+Eight reproducible regression suites are included:
 
 ```bash
 python tests/validation_suite.py       # 8 checks from 2.0.2
@@ -78,6 +78,7 @@ python tests/audit_2_2_dynamics.py           # 24 checks
 python tests/audit_2_2_corefm.py             # 21 checks
 python tests/audit_2_2_modulation_shape.py   # 15 checks
 python tests/audit_2_2_amfm_profile.py       # 20 checks
+python tests/audit_2_2_periodicity.py        # 12 checks (experimental periodicity index)
 ```
 
 All checks use synthetic signals with known rate, extent and shape. Further outputs are in `VALIDATION_RESULTS.csv` and `CORRECTIONS_AND_VALIDATION.md`.
