@@ -9,7 +9,7 @@ authors:
 repository-code: "https://github.com/tiagolbc/vibratoscope"
 url: "https://www.vibratoscope.com"
 license: MIT
-date-released: "2026-12-13"
+date-released: "2026-12-14"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.15262078"
