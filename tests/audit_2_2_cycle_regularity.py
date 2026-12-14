@@ -620,8 +620,19 @@ def test_r2_outlier_filter_keeps_cycle_extremes():
             assert not np.any(removed[~mask]), "frames of the contour were removed with the octave errors"
 
 
+def test_rate_from_mean_period():
+    """FullCycle_Rate_FromMeanPeriod_Hz is the reciprocal of the mean period."""
+    from cycle_model import summarize_full_cycles
+    periods = [0.15, 0.20, 0.25, 0.20]
+    full = [{"period_s": p, "rate_hz": 1.0 / p, "half_extent_cents": 50.0, "full_extent_cents": 100.0} for p in periods]
+    out = summarize_full_cycles(full)
+    assert abs(out["FullCycle_Rate_FromMeanPeriod_Hz"] - 5.0) < 1e-9, out["FullCycle_Rate_FromMeanPeriod_Hz"]
+    assert out["FullCycle_Rate_Hz"] > 5.0, out["FullCycle_Rate_Hz"]
+
+
 def main():
     tests = [
+        test_rate_from_mean_period,
         test_d01_recurrence_threshold_is_a_quantile,
         test_d02_line_length_in_periods,
         test_d03_drift_does_not_change_nonlinear_measures,

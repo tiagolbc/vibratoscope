@@ -6,7 +6,7 @@
 from PyInstaller.utils.hooks import collect_data_files
 
 ROOT = SPECPATH + "/.."
-VERSION = "2.1.1"
+VERSION = "2.2.0"
 
 a = Analysis(
     [ROOT + "/run.py"],

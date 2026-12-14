@@ -679,6 +679,10 @@ def summarize_full_cycles(full: Sequence[Dict]) -> Dict[str, float]:
     return {
         "FullCycle_Windows": int(len(full)),
         "FullCycle_Rate_Hz": nanmean("rate_hz"),
+        # 2.2.0: reciprocal of the mean period (cycles per second). The mean of
+        # the per-cycle rates (FullCycle_Rate_Hz) exceeds it by about CV^2 when
+        # the periods vary, for example +0.45 % at a rate CV of 6.7 %.
+        "FullCycle_Rate_FromMeanPeriod_Hz": (1.0 / nanmean("period_s")) if np.isfinite(nanmean("period_s")) and nanmean("period_s") > 0 else np.nan,
         "FullCycle_Rate_SD_Hz": _within_region_sd(full, "rate_hz"),
         "FullCycle_Rate_CV_percent": cv("rate_hz"),
         "FullCycle_HalfExtent_cents": nanmean("half_extent_cents"),

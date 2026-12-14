@@ -12,4 +12,4 @@ if ($LASTEXITCODE -ne 0) { throw "Self-test failed" }
 Get-Content "$env:TEMP\vibratoscope_selftest.json"
 $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
 & $makensis installer\VibratoScope_Installer.nsi
-Write-Host "OK: dist\VibratoScope_2.1.1_Setup.exe"
+Write-Host "OK: dist\VibratoScope_2.2.0_Setup.exe"
