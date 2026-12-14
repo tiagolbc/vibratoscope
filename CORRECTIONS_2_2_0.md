@@ -48,7 +48,20 @@ Median absolute difference from the target (synthetic) or from the reference (si
 | Singing | HPS | 0.074 -> 0.062 | 16.4 -> 12.9 |
 | Singing | REAPER | 0.027 -> 0.058 | 11.4 -> 16.4 |
 
-The singing reference is a measurement by another method (RMS-based extent), not a ground truth. Individual singing excerpts change by up to 0.85 Hz and 30 cents (HPS and REAPER); the comparison per file is in the audit folder (`compare_211_220.csv`).
+The singing reference is a measurement by another method (RMS-based extent), not a ground truth. Individual singing excerpts change by up to 0.85 Hz and 30 cents; the largest changes are HPS and REAPER contours of excerpts with 2 to 9 complete cycles.
+
+The change on the singing excerpts was examined by repeating the 64 measurements with the earlier outlier filter, with the earlier treatment of half-cycles next to an interruption, and with both. Neither accounts for the change (median difference from 2.1.1 unchanged in all four estimators), so it comes from the timing and level of the extrema. Each result was then compared with an estimate taken from the same F0 contour by a different method (period from upward zero crossings of the fundamental band, half-extent from the cycle range of a contour that keeps harmonics 1 to 3), over the 54 contours where that estimate is usable:
+
+| Estimator | Half-extent, median absolute difference (cents) | Rate, median absolute difference (Hz) |
+|---|---|---|
+| Praat | 10.1 -> 3.1 | 0.042 -> 0.036 |
+| pYIN | 3.3 -> 2.2 | 0.062 -> 0.099 |
+| HPS | 6.6 -> 1.7 | 0.051 -> 0.059 |
+| REAPER | 10.1 -> 3.3 | 0.070 -> 0.084 |
+
+The half-extent of 2.1.1 was biased upward on real voices because tracker noise switched the cycle model to raw-contour timing in part of the files (correction A1). For the rate, the two independent estimates of the same contour (zero crossings and autocorrelation) differ from each other by a median of 0.03 to 0.06 Hz, so the rate changes are within what the definition of the rate allows.
+
+The primary rate is the mean of the per-cycle rates. With variable periods it exceeds the reciprocal of the mean period by about the squared CV (0.45 % at a rate CV of 6.7 %, the median of the singing excerpts). The new output `FullCycle_Rate_FromMeanPeriod_Hz` gives the reciprocal of the mean period.
 
 ## Known limits after the corrections
 
@@ -66,7 +79,7 @@ The singing reference is a measurement by another method (RMS-based extent), not
 |---|---|
 | `tests/validation_audit_2_1.py` | 22 |
 | `tests/validation_suite.py` | 8 |
-| `tests/audit_2_2_cycle_regularity.py` | 21 |
+| `tests/audit_2_2_cycle_regularity.py` | 22 |
 | `tests/audit_2_2_dynamics.py` | 24 |
 | `tests/audit_2_2_corefm.py` | 21 |
 | `tests/audit_2_2_modulation_shape.py` | 15 |

@@ -169,7 +169,7 @@ from vibrato_advanced_options import (
     ADVANCED_CREDITS_ADDITION,
 )
 
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.2.0"
 
 UI_BG = "#09111f"
 UI_PANEL = "#0f1b2d"
@@ -4645,6 +4645,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "CycleModel_ShapePreserved_Regions": summary_data.get("CycleModel_ShapePreserved_Regions", np.nan),
             "FullCycle_Windows": summary_data.get("FullCycle_Windows", np.nan),
             "FullCycle_Rate_Hz": summary_data.get("FullCycle_Rate_Hz", np.nan),
+            "FullCycle_Rate_FromMeanPeriod_Hz": summary_data.get("FullCycle_Rate_FromMeanPeriod_Hz", np.nan),
             "FullCycle_Rate_CV_%": summary_data.get("FullCycle_Rate_CV_percent", np.nan),
             "FullCycle_HalfExtent_cents": summary_data.get("FullCycle_HalfExtent_cents", np.nan),
             "FullCycle_HalfExtent_CV_%": summary_data.get("FullCycle_HalfExtent_CV_percent", np.nan),

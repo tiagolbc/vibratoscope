@@ -1,8 +1,10 @@
-# 🎵 VibratoScope 2.1.1
+# 🎵 VibratoScope 2.2.0
 
 **VibratoScope** is an open-source Python environment for high-resolution analysis of vocal vibrato, designed for voice science, singing voice research, vocal pedagogy, and professional voice applications.
 
-Version **2.1.1** adds an octave guard for the pYIN and REAPER trackers to 2.1.0 (correction C25). Version 2.1.0 is a research release. A scientific audit of 2.0.2 led to measurement corrections, the port of the cycle model of VibratoScope Web 0.9.9 (developed with Peter Pabon), a corrected Core FM definition, and an extended validation suite. Every analytic change is documented in [`CORRECTIONS_2_1_0.md`](CORRECTIONS_2_1_0.md).
+Version **2.2.0** corrects the modules that describe vibrato beyond rate and half-extent (cycle variability, nonlinear regularity, Core FM, dynamics, modulation shape, source-filter AM/FM and the Research Profile) after an audit of 2.1.1; see [`CORRECTIONS_2_2_0.md`](CORRECTIONS_2_2_0.md) and the [release notes](release/v2.2.0/RELEASE_NOTES_v2.2.0.md). Results of 2.2.0 are not comparable with 2.1.1 for those modules, and `corefm_definition = "2.0.3"` reproduces the earlier Core FM.
+
+Version **2.1.1** added an octave guard for the pYIN and REAPER trackers to 2.1.0 (correction C25). Version 2.1.0 is a research release. A scientific audit of 2.0.2 led to measurement corrections, the port of the cycle model of VibratoScope Web 0.9.9 (developed with Peter Pabon), a corrected Core FM definition, and an extended validation suite. Every analytic change is documented in [`CORRECTIONS_2_1_0.md`](CORRECTIONS_2_1_0.md).
 
 > **JOSS submission snapshot:** the historical software version associated with JOSS review **openjournals/joss-reviews#10085** is preserved unchanged in the branch [`joss-submission-10085`](https://github.com/tiagolbc/vibratoscope/tree/joss-submission-10085). The `main` branch now tracks active VibratoScope development.
 
@@ -13,7 +15,7 @@ Version **2.1.1** adds an octave guard for the pYIN and REAPER trackers to 2.1.0
 
 ## Current desktop version
 
-**VibratoScope 2.1.1**
+**VibratoScope 2.2.0**
 
 Main launcher:
 
@@ -66,11 +68,16 @@ Values from 2.0.x and 2.1.0 are not interchangeable for the half-extent of asymm
 
 ## Validation
 
-Two reproducible regression suites are included:
+Seven reproducible regression suites are included:
 
 ```bash
 python tests/validation_suite.py       # 8 checks from 2.0.2
 python tests/validation_audit_2_1.py   # 22 checks for the 2.1.0 and 2.1.1 corrections
+python tests/audit_2_2_cycle_regularity.py   # 22 checks for the 2.2.0 corrections
+python tests/audit_2_2_dynamics.py           # 24 checks
+python tests/audit_2_2_corefm.py             # 21 checks
+python tests/audit_2_2_modulation_shape.py   # 15 checks
+python tests/audit_2_2_amfm_profile.py       # 20 checks
 ```
 
 All checks use synthetic signals with known rate, extent and shape. Further outputs are in `VALIDATION_RESULTS.csv` and `CORRECTIONS_AND_VALIDATION.md`.
