@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 """
-research_Profile.py
-=====================
+research_profile.py
+===================
 
 Research-oriented vibrato Profile module for Vibrato Scope.
 
@@ -10,6 +10,16 @@ This module is intentionally different from the dynamic contour module.
 It works mainly in the cycle domain, using HoE / rHE time series, robust
 full-vs-steady comparison, descriptive trend descriptors, explicit phase
 summaries, Profile labels, onset-transition duration descriptors, and QC flags.
+
+Units and wording (2.2.0)
+-------------------------
+The cycle-domain series (rate, HoE, rHE) hold one value per HALF-cycle
+(extremum to next extremum). Option names ending in "_cycles" count
+half-cycles (kept for compatibility). Exported counts named "Cycles" are
+full cycles; "HalfCycles" counts are given beside them. CVs and the
+irregularity test use non-overlapping full cycles. Labels are rule-based
+descriptions with heuristic thresholds (no normative source); the texts
+describe the contour and do not state a cause or an intention.
 
 Important
 ---------
@@ -52,7 +62,8 @@ RESEARCH_HOE_DESCRIPTION = (
 
 RESEARCH_RHE_DESCRIPTION = (
     "rHE = cycle-domain relative half-extent computed from the deviation of "
-    "successive extrema around an independently estimated intended middle line. "
+    "successive extrema around a local middle line (smoothed mean of the peak "
+    "and trough envelopes). "
     "This is a research/Profile descriptor, not the same as Dynamic Extent or "
     "the Final Analysis extent summary."
 )
@@ -114,6 +125,22 @@ RESEARCH_PROFILE_DEFAULTS: Dict[str, float | str | bool] = {
     "plateau_tol_floor_rate_hz": 0.2,
     "monotonicity_threshold": 0.60,
 
+    # ---- 2.2.0 ----
+    # Label uncertain_short_excerpt below this number of FULL cycles.
+    "min_full_cycles_for_profile": 5.0,
+    # Irregularity: cycle-to-cycle variation (see _roughness_percent) of the
+    # full-cycle extent / rate, in percent. Heuristic defaults.
+    "irregular_extent_roughness_percent": 15.0,
+    "irregular_rate_roughness_percent": 8.0,
+    # A deciding value within this relative distance of its threshold adds
+    # the QC flag borderline_label.
+    "borderline_margin_ratio": 0.20,
+    # Monotonic trend: total change (late - early) relative to the central
+    # level. Replaces the absolute slopes strong_slope_* (kept above for
+    # compatibility, no longer used), which did not scale with the size of
+    # the series or with the duration.
+    "monotonic_min_relative_change": 0.20,
+
     # ---- new independent intended-middle-line settings for rHE ----
     "intended_midline_window_cycles": 9,
     "intended_midline_polyorder": 2,
@@ -128,7 +155,7 @@ class ResearchPhase:
     start_time_s: float
     end_time_s: float
     duration_s: float
-    n_cycles: int
+    n_cycles: float  # full cycles (2.2.0); 2.1.x stored the number of half-cycles
     mean_rate_hz: float = np.nan
     mean_hoe_cents: float = np.nan
     mean_rhe_cents: float = np.nan
@@ -136,6 +163,7 @@ class ResearchPhase:
     cv_hoe_percent: float = np.nan
     cv_rhe_percent: float = np.nan
     notes: str = ""
+    n_half_cycles: int = 0
 
 
 @dataclass
@@ -152,8 +180,11 @@ class TrendDescriptorSummary:
     release_strength: float = np.nan
     plateau_score: float = np.nan
     monotonicity_rho: float = np.nan
-    variability_percent: float = np.nan
+    variability_percent: float = np.nan  # 2.2.0: cycle-to-cycle variation (%), see _roughness_percent
     label: str = "undetermined"
+    early_change: float = np.nan   # (early - central) / central, signed
+    late_change: float = np.nan    # (late - central) / central, signed
+    plateau_score_mid: float = np.nan
 
 
 @dataclass
@@ -221,6 +252,23 @@ class ResearchProfileResult:
     interpretation_lines: List[str] = field(default_factory=list)
     qc_flags: List[str] = field(default_factory=list)
     phases: List[ResearchPhase] = field(default_factory=list)
+
+    # ---- 2.2.0 ----
+    full_cycle_time_s: np.ndarray = field(default_factory=lambda: np.array([], dtype=float))
+    full_cycle_rate_hz: np.ndarray = field(default_factory=lambda: np.array([], dtype=float))
+    full_cycle_extent_cents: np.ndarray = field(default_factory=lambda: np.array([], dtype=float))
+    n_full_cycles: float = np.nan
+    extent_roughness_percent: float = np.nan
+    rate_roughness_percent: float = np.nan
+    profile_confidence: str = "not_available"   # clear | borderline | not_available
+    profile_text: str = "not_available"
+    options_used: Dict[str, float | str | bool] = field(default_factory=dict)
+
+
+class TooFewCyclesError(ValueError):
+    """Raised by _prepare_cycle_domain_series when the excerpt holds too few
+    vibrato half-cycles; analyze_research_profile turns it into the label
+    uncertain_short_excerpt."""
 
 
 def _as_float_array(x) -> np.ndarray:
@@ -726,7 +774,7 @@ def _prepare_cycle_domain_series(
     vib_valid = vibrato_component[valid]
 
     if t_valid.size < 6:
-        raise ValueError("Too few valid contour points for Profile analysis.")
+        raise TooFewCyclesError("Too few valid contour points for Profile analysis.")
 
     peaks_idx_valid, _ = find_peaks(
         vib_valid,
@@ -746,7 +794,7 @@ def _prepare_cycle_domain_series(
     )
 
     if extrema_idx_valid.size < 7:
-        raise ValueError("Too few vibrato extrema were detected for Research Profile Analysis.")
+        raise TooFewCyclesError("Too few vibrato extrema were detected for Research Profile Analysis.")
 
     valid_to_full = np.where(valid)[0]
     peaks_idx = valid_to_full[peaks_idx_valid]
@@ -797,7 +845,7 @@ def _prepare_cycle_domain_series(
     #    envelopes. This makes rHE independent from HoE.
     # ------------------------------------------------------------------
     if peaks_idx.size < 2 or troughs_idx.size < 2:
-        raise ValueError("Too few peaks/troughs to build intended middle line.")
+        raise TooFewCyclesError("Too few peaks/troughs to build intended middle line.")
 
     peak_t = peak_times_refined
     peak_y = peak_values_refined
@@ -813,7 +861,7 @@ def _prepare_cycle_domain_series(
     trough_y = trough_y[valid_t]
 
     if peak_t.size < 2 or trough_t.size < 2:
-        raise ValueError("Too few valid peaks/troughs to build intended middle line.")
+        raise TooFewCyclesError("Too few valid peaks/troughs to build intended middle line.")
 
     upper_env_interp = PchipInterpolator(peak_t, peak_y, extrapolate=True)
     lower_env_interp = PchipInterpolator(trough_t, trough_y, extrapolate=True)
@@ -913,7 +961,7 @@ def _prepare_cycle_domain_series(
     cycle_index = np.arange(cycle_center_time_s.size, dtype=int)
 
     if cycle_center_time_s.size < int(opts["min_cycles_for_analysis"]):
-        raise ValueError("Too few valid half-cycles for Research Profile Analysis.")
+        raise TooFewCyclesError("Too few valid half-cycles for Research Profile Analysis.")
 
     return {
         "times_uniform": t_uniform,
@@ -1008,43 +1056,140 @@ def _trim_edges(x: np.ndarray, y: np.ndarray, trim_cycles: int) -> Tuple[np.ndar
 
 
 def _classify_trend_label(
-    strong_slope: float,
-    slope_per_s: float,
-    onset_strength: float,
-    release_strength: float,
-    plateau_score: float,
+    early_change: float,
+    late_change: float,
+    plateau_whole: float,
+    plateau_mid: float,
     monotonicity_rho: float,
-    variability_percent: float,
+    roughness_percent: float,
     options: Dict[str, float | str | bool],
+    is_rate: bool = False,
 ) -> str:
-    rise_drop_ratio = float(options["rise_drop_ratio"])
+    """Descriptive trend label of one half-cycle series (2.2.0 rules).
+
+    early_change / late_change: (median of the first / last 20 % of the
+    trimmed, smoothed series - median of its central 40 %) / central median.
+    plateau_whole / plateau_mid: share of the whole trimmed span / of its
+    central 40 % that lies within the plateau tolerance of the central
+    median. roughness_percent: cycle-to-cycle variability (see
+    _roughness_percent).
+
+    Order of the rules:
+    0. cycle-to-cycle variability above the irregularity threshold
+       -> variable_or_fragmented (tested first: a shape read from an
+       irregular series is not meaningful);
+    1. change in the same direction on both sides of the centre, total
+       relative change >= monotonic_min_relative_change and
+       |Spearman rho| >= monotonicity_threshold -> monotonic_increase /
+       monotonic_decrease (relative, so it scales with the size of the
+       series and with the duration);
+    2. early and late parts lower than the centre by rise_drop_ratio, with
+       a plateau in the centre -> rise_plateau_fall; only early ->
+       rising_to_plateau; only late -> steady_to_release;
+    3. neither, and >= 85 % of the whole span on the plateau -> steady_plateau;
+    4. otherwise mixed_trend.
+
+    The thresholds are heuristic defaults without a normative source.
+    """
+    thr = float(options["rise_drop_ratio"])
+    half = 0.5 * thr
     mono_thr = float(options["monotonicity_threshold"])
+    mono_change = float(options.get("monotonic_min_relative_change", 0.20))
+    rough_thr = float(options.get(
+        "irregular_rate_roughness_percent" if is_rate else "irregular_extent_roughness_percent",
+        8.0 if is_rate else 15.0))
 
-    if plateau_score >= 0.80 and onset_strength >= rise_drop_ratio and release_strength >= rise_drop_ratio:
-        return "rise_plateau_fall"
-
-    if plateau_score >= 0.80 and onset_strength >= rise_drop_ratio and release_strength < rise_drop_ratio:
-        return "rising_to_plateau"
-
-    if plateau_score >= 0.80 and onset_strength < rise_drop_ratio and release_strength >= rise_drop_ratio:
-        return "steady_to_release"
-
-    # 2.1.0: a consistent, strong monotonic change is tested before the
-    # plateau rule, because a moderate ramp stays within the plateau
-    # tolerance around its own median.
-    if np.isfinite(monotonicity_rho) and np.isfinite(slope_per_s):
-        if monotonicity_rho >= mono_thr and slope_per_s >= strong_slope:
-            return "monotonic_increase"
-        if monotonicity_rho <= -mono_thr and slope_per_s <= -strong_slope:
-            return "monotonic_decrease"
-
-    if plateau_score >= 0.85 and onset_strength < rise_drop_ratio and release_strength < rise_drop_ratio:
-        return "steady_plateau"
-
-    if np.isfinite(variability_percent) and variability_percent >= 18.0:
+    if not (np.isfinite(early_change) and np.isfinite(late_change)):
+        return "undetermined"
+    if np.isfinite(roughness_percent) and roughness_percent >= rough_thr:
         return "variable_or_fragmented"
 
+    e, l = float(early_change), float(late_change)
+    rho = monotonicity_rho if np.isfinite(monotonicity_rho) else 0.0
+    if e <= -half and l >= half and (l - e) >= mono_change and rho >= mono_thr:
+        return "monotonic_increase"
+    if e >= half and l <= -half and (e - l) >= mono_change and rho <= -mono_thr:
+        return "monotonic_decrease"
+
+    mid_ok = np.isfinite(plateau_mid) and plateau_mid >= 0.80
+    if e <= -thr and l <= -thr:
+        return "rise_plateau_fall" if mid_ok else "mixed_trend"
+    if e <= -thr and abs(l) < thr:
+        return "rising_to_plateau" if mid_ok else "mixed_trend"
+    if abs(e) < thr and l <= -thr:
+        return "steady_to_release" if mid_ok else "mixed_trend"
+    if abs(e) < thr and abs(l) < thr and np.isfinite(plateau_whole) and plateau_whole >= 0.85:
+        return "steady_plateau"
     return "mixed_trend"
+
+
+def _roughness_percent(series: np.ndarray) -> float:
+    """Cycle-to-cycle variability: 100 * SD(successive differences) / sqrt(2) / mean.
+
+    For independent values this equals the coefficient of variation; unlike
+    the CV it is not raised by a slow rise or fall of the series, so it
+    separates irregularity from envelope shape.
+    """
+    x = _as_float_array(series)
+    x = x[np.isfinite(x)]
+    if x.size < 4:
+        return np.nan
+    m = float(np.mean(x))
+    if m == 0:
+        return np.nan
+    return float(100.0 * np.std(np.diff(x), ddof=1) / np.sqrt(2.0) / abs(m))
+
+
+def _full_cycle_series(
+    cycle_center_time_s: np.ndarray,
+    cycle_time_s: np.ndarray,
+    values: np.ndarray,
+    start: int = 0,
+    end: Optional[int] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Non-overlapping full cycles built from pairs of adjacent half-cycles.
+
+    Returns (centre time, rate in Hz, mean of the two half-cycle values) for
+    the pairs (start, start+1), (start+2, start+3), ... up to end inclusive.
+    The rate is 1 / (sum of the two half-cycle durations), so successive
+    values share no extremum-to-extremum interval. The mean of a rising and
+    a falling half-cycle cancels a linear pitch glide in HoE.
+    """
+    tc = _as_float_array(cycle_center_time_s)
+    dt = _as_float_array(cycle_time_s)
+    v = _as_float_array(values)
+    n = min(tc.size, dt.size, v.size)
+    if end is None:
+        end = n - 1
+    end = min(int(end), n - 1)
+    t_out, r_out, v_out = [], [], []
+    j = max(0, int(start))
+    while j + 1 <= end:
+        t_end_first = tc[j] + 0.5 * dt[j]
+        t_start_second = tc[j + 1] - 0.5 * dt[j + 1]
+        contiguous = abs(t_end_first - t_start_second) <= 1e-6 + 0.02 * (dt[j] + dt[j + 1])
+        period = dt[j] + dt[j + 1]
+        if contiguous and np.isfinite(period) and period > 0:
+            t_out.append(0.5 * (tc[j] - 0.5 * dt[j] + tc[j + 1] + 0.5 * dt[j + 1]))
+            r_out.append(1.0 / period)
+            v_out.append(0.5 * (v[j] + v[j + 1]))
+            j += 2
+        else:
+            j += 1
+    return np.asarray(t_out, dtype=float), np.asarray(r_out, dtype=float), np.asarray(v_out, dtype=float)
+
+
+def _trend_input_series(series: np.ndarray, target_name: str) -> np.ndarray:
+    """Series given to the trend smoothing. For HoE, each value is averaged
+    with the next one: under a pitch glide the HoE of rising and falling
+    half-cycles alternates (30 / 70 cents for a 50-cent vibrato with a
+    400 cents/s glide), and the mean of a rising and a falling half-cycle
+    cancels a linear glide."""
+    y = _as_float_array(series).copy()
+    if str(target_name).strip().lower() == "hoe" and y.size >= 2:
+        y[:-1] = 0.5 * (y[:-1] + y[1:])
+        y[-1] = y[-2]
+    return y
 
 
 def _build_trend_descriptor(
@@ -1053,19 +1198,29 @@ def _build_trend_descriptor(
     target_name: str,
     steady_run: Optional[Tuple[int, int]],
     options: Dict[str, float | str | bool],
+    roughness_percent: Optional[float] = None,
 ) -> TrendDescriptorSummary:
+    """Trend descriptors of one half-cycle series.
+
+    2.2.0: the reference level ("core") is the median of the central 40 % of
+    the trimmed, smoothed series, and PlateauScore is the share of the WHOLE
+    trimmed span within the plateau tolerance of it. In 2.1.x both were taken
+    inside the steady run, which had been selected for being steady, so the
+    score was close to 1 for any note. steady_run is kept in the signature
+    and no longer used.
+    """
     t = _as_float_array(cycle_center_time_s)
     y = _as_float_array(series)
 
     sm = _smooth_cycle_series(
-        y,
+        _trend_input_series(y, target_name),
         window_cycles=int(options["trend_savgol_window_cycles"]),
         polyorder=int(options["trend_savgol_polyorder"]),
     )
 
     tt, yy = _trim_edges(t, sm, int(options["trend_trim_cycles"]))
 
-    if tt.size < 3:
+    if tt.size < 5:
         return TrendDescriptorSummary(
             target_name=target_name,
             n_points=int(np.sum(np.isfinite(y))),
@@ -1073,41 +1228,36 @@ def _build_trend_descriptor(
             label="insufficient_data",
         )
 
-    early_n = max(3, int(np.ceil(tt.size * 0.20)))
-    late_n = max(3, int(np.ceil(tt.size * 0.20)))
-
+    early_n = max(2, int(np.ceil(tt.size * 0.20)))
+    late_n = early_n
     early_median = _safe_nanmedian(yy[:early_n])
     late_median = _safe_nanmedian(yy[-late_n:])
 
-    if steady_run is not None:
-        s0, s1 = steady_run
-        core_slice = sm[s0:s1 + 1]
-    else:
-        mid0 = int(np.floor(tt.size * 0.30))
-        mid1 = int(np.ceil(tt.size * 0.70))
-        core_slice = yy[mid0:mid1]
-
+    mid0 = int(np.floor(tt.size * 0.30))
+    mid1 = max(mid0 + 1, int(np.ceil(tt.size * 0.70)))
+    core_slice = yy[mid0:mid1]
     core_median = _safe_nanmedian(core_slice)
     if not np.isfinite(core_median):
         core_median = _safe_nanmedian(yy)
 
     denom = max(abs(core_median), 1e-9)
-    onset_strength = max(0.0, float((core_median - early_median) / denom)) if np.isfinite(early_median) else np.nan
-    release_strength = max(0.0, float((core_median - late_median) / denom)) if np.isfinite(late_median) else np.nan
+    early_change = float((early_median - core_median) / denom) if np.isfinite(early_median) else np.nan
+    late_change = float((late_median - core_median) / denom) if np.isfinite(late_median) else np.nan
+    onset_strength = max(0.0, -early_change) if np.isfinite(early_change) else np.nan
+    release_strength = max(0.0, -late_change) if np.isfinite(late_change) else np.nan
 
-    # 2.1.0: absolute floors in the unit of the series. 2.0.x used a floor of
-    # 3.0 and a strong-slope threshold of 6.0 per second for every series,
-    # values meant for cents; for rate (Hz) they made every rate trend a
-    # plateau and a rise from 5 to 7 Hz was labelled steady.
+    # Absolute floors in the unit of the series (cents, or Hz for rate).
     is_rate = str(target_name).strip().lower().startswith("rate")
     tol_floor = float(options.get("plateau_tol_floor_rate_hz", 0.2)) if is_rate else 3.0
     tol = max(tol_floor, float(options["plateau_tol_ratio"]) * abs(core_median))
-    if np.sum(np.isfinite(core_slice)) > 0:
-        plateau_score = float(np.mean(np.abs(core_slice - core_median) <= tol))
-    else:
-        plateau_score = np.nan
+    plateau_score = float(np.mean(np.abs(yy - core_median) <= tol)) if yy.size else np.nan
+    plateau_mid = float(np.mean(np.abs(core_slice - core_median) <= tol)) if core_slice.size else np.nan
 
-    variability_percent = _cv_percent(core_slice)
+    if roughness_percent is None:
+        raw = y[np.isfinite(y)]
+        pairs = 0.5 * (raw[0:raw.size - raw.size % 2:2] + raw[1::2]) if raw.size >= 2 else raw
+        roughness_percent = _roughness_percent(pairs)
+    variability_percent = float(roughness_percent) if roughness_percent is not None and np.isfinite(roughness_percent) else np.nan
 
     t0 = tt - tt[0]
     if np.sum(np.isfinite(t0) & np.isfinite(yy)) >= 2 and np.nanmax(t0) > np.nanmin(t0):
@@ -1122,21 +1272,19 @@ def _build_trend_descriptor(
     monotonicity_rho = _safe_spearman(tt, yy)
 
     if np.isfinite(early_median) and np.isfinite(late_median):
-        delta_percent = float((late_median - early_median) / max(abs(core_median), 1e-9) * 100.0)
+        delta_percent = float((late_median - early_median) / denom * 100.0)
     else:
         delta_percent = np.nan
 
-    strong_slope = (float(options.get("strong_slope_rate_hz_per_s", 0.25)) if is_rate
-                    else float(options["strong_slope_cents_per_s"]))
     label = _classify_trend_label(
-        strong_slope=strong_slope,
-        slope_per_s=slope_per_s,
-        onset_strength=onset_strength,
-        release_strength=release_strength,
-        plateau_score=plateau_score,
+        early_change=early_change,
+        late_change=late_change,
+        plateau_whole=plateau_score,
+        plateau_mid=plateau_mid,
         monotonicity_rho=monotonicity_rho,
-        variability_percent=variability_percent,
+        roughness_percent=variability_percent,
         options=options,
+        is_rate=is_rate,
     )
 
     return TrendDescriptorSummary(
@@ -1154,6 +1302,9 @@ def _build_trend_descriptor(
         monotonicity_rho=monotonicity_rho,
         variability_percent=variability_percent,
         label=label,
+        early_change=early_change,
+        late_change=late_change,
+        plateau_score_mid=plateau_mid,
     )
 
 
@@ -1202,12 +1353,12 @@ def _find_steady_run(
     runs = _contiguous_true_runs(steady_mask)
     if runs:
         valid_runs = [(s, e) for s, e in runs if (e - s + 1) >= min_cycles]
+        # 2.2.0: a run shorter than steady_min_cycles is not a steady core
+        # (2.1.x fell back to the longest run of any length, even a single
+        # half-cycle, whose CVs are undefined).
         if valid_runs:
             lengths = [e - s + 1 for s, e in valid_runs]
             run = valid_runs[int(np.argmax(lengths))]
-        else:
-            lengths = [e - s + 1 for s, e in runs]
-            run = runs[int(np.argmax(lengths))]
 
     return local_cv_rate, local_cv_hoe, local_cv_rhe, steady_mask, run
 
@@ -1220,8 +1371,17 @@ def _summarize_phase(
     rate_hz: np.ndarray,
     hoe_cents: np.ndarray,
     rhe_cents: np.ndarray,
+    cycle_time_s: Optional[np.ndarray] = None,
 ) -> ResearchPhase:
     idx = slice(start, end + 1)
+    n_half = int(end - start + 1)
+    if cycle_time_s is not None:
+        # 2.2.0: CVs from non-overlapping full cycles (see _full_cycle_series).
+        _, rate_fc, hoe_fc = _full_cycle_series(cycle_center_time_s, cycle_time_s, hoe_cents, start, end)
+        _, _, rhe_fc = _full_cycle_series(cycle_center_time_s, cycle_time_s, rhe_cents, start, end)
+        cv_rate, cv_hoe, cv_rhe = _cv_percent(rate_fc), _cv_percent(hoe_fc), _cv_percent(rhe_fc)
+    else:
+        cv_rate, cv_hoe, cv_rhe = _cv_percent(rate_hz[idx]), _cv_percent(hoe_cents[idx]), _cv_percent(rhe_cents[idx])
     return ResearchPhase(
         name=name,
         start_idx=start,
@@ -1229,13 +1389,14 @@ def _summarize_phase(
         start_time_s=float(cycle_center_time_s[start]),
         end_time_s=float(cycle_center_time_s[end]),
         duration_s=float(cycle_center_time_s[end] - cycle_center_time_s[start]),
-        n_cycles=int(end - start + 1),
+        n_cycles=0.5 * n_half,
         mean_rate_hz=_safe_nanmean(rate_hz[idx]),
         mean_hoe_cents=_safe_nanmean(hoe_cents[idx]),
         mean_rhe_cents=_safe_nanmean(rhe_cents[idx]),
-        cv_rate_percent=_cv_percent(rate_hz[idx]),
-        cv_hoe_percent=_cv_percent(hoe_cents[idx]),
-        cv_rhe_percent=_cv_percent(rhe_cents[idx]),
+        cv_rate_percent=cv_rate,
+        cv_hoe_percent=cv_hoe,
+        cv_rhe_percent=cv_rhe,
+        n_half_cycles=n_half,
     )
 
 
@@ -1247,6 +1408,7 @@ def _build_phase_summaries(
     steady_run: Optional[Tuple[int, int]],
     onset_idx: Optional[int],
     release_idx: Optional[int],
+    cycle_time_s: Optional[np.ndarray] = None,
 ) -> List[ResearchPhase]:
     n = cycle_center_time_s.size
     phases: List[ResearchPhase] = []
@@ -1255,22 +1417,22 @@ def _build_phase_summaries(
         return phases
 
     if steady_run is None:
-        phases.append(_summarize_phase("full_excerpt", 0, n - 1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents))
+        phases.append(_summarize_phase("full_excerpt", 0, n - 1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents, cycle_time_s))
         return phases
 
     s0, s1 = steady_run
 
     if onset_idx is not None and onset_idx < s0:
-        phases.append(_summarize_phase("onset_transition", onset_idx, s0 - 1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents))
+        phases.append(_summarize_phase("onset_transition", onset_idx, s0 - 1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents, cycle_time_s))
     elif s0 > 0:
-        phases.append(_summarize_phase("pre_steady", 0, s0 - 1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents))
+        phases.append(_summarize_phase("pre_steady", 0, s0 - 1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents, cycle_time_s))
 
-    phases.append(_summarize_phase("steady_core", s0, s1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents))
+    phases.append(_summarize_phase("steady_core", s0, s1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents, cycle_time_s))
 
     if release_idx is not None and release_idx > s1:
-        phases.append(_summarize_phase("release_transition", release_idx, n - 1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents))
+        phases.append(_summarize_phase("release_transition", release_idx, n - 1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents, cycle_time_s))
     elif s1 < n - 1:
-        phases.append(_summarize_phase("post_steady", s1 + 1, n - 1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents))
+        phases.append(_summarize_phase("post_steady", s1 + 1, n - 1, cycle_center_time_s, rate_hz, hoe_cents, rhe_cents, cycle_time_s))
 
     return phases
 
@@ -1376,7 +1538,8 @@ def _compute_onset_metrics(
 
     metrics["onset_candidate_time_s"] = float(cycle_center_time_s[onset_idx])
     metrics["onset_transition_duration_s"] = float(cycle_center_time_s[s0] - cycle_center_time_s[onset_idx])
-    metrics["onset_transition_cycles"] = float(s0 - onset_idx)
+    # full cycles (2.2.0; 2.1.x stored the number of half-cycles)
+    metrics["onset_transition_cycles"] = 0.5 * float(s0 - onset_idx)
 
     x = cycle_center_time_s[onset_idx:s0 + 1]
     x0 = x - x[0]
@@ -1397,6 +1560,24 @@ def _compute_onset_metrics(
     return metrics
 
 
+PROFILE_LABEL_TEXT: Dict[str, str] = {
+    "uncertain_short_excerpt": "too few vibrato cycles to describe",
+    "fragmented_multiphase": "irregular (high cycle-to-cycle variability)",
+    "rise_plateau_fall": "extent rises, holds, then falls",
+    "rising_to_plateau": "extent rises, then holds",
+    "steady_to_release": "extent holds, then falls",
+    "steady_plateau_excerpt": "steady extent",
+    "steady_plateau": "steady",
+    "monotonic_increase": "increases throughout",
+    "monotonic_decrease": "decreases throughout",
+    "uncertain_Profile": "no single pattern",
+    "variable_or_fragmented": "irregular (high cycle-to-cycle variability)",
+    "mixed_trend": "no single pattern",
+    "insufficient_data": "not available (too few cycles)",
+    "undetermined": "not available",
+}
+
+
 def _assign_Profile(
     steady_run: Optional[Tuple[int, int]],
     onset_idx: Optional[int],
@@ -1407,70 +1588,169 @@ def _assign_Profile(
     full_cv_hoe_percent: float,
     full_cv_rate_percent: float,
     qc_flags: List[str],
+    extent_roughness_percent: float = np.nan,
+    rate_roughness_percent: float = np.nan,
+    options: Optional[Dict[str, float | str | bool]] = None,
 ) -> Tuple[str, List[str], List[str]]:
+    """Profile label (2.2.0 order of rules).
+
+    1. too_few_cycles -> uncertain_short_excerpt.
+    2. Cycle-to-cycle variability of the full-cycle extent or rate above the
+       irregularity thresholds -> fragmented_multiphase. This is tested
+       before any envelope shape, and it grows with irregularity.
+    3. HoE trend label (rise_plateau_fall, rising_to_plateau,
+       steady_to_release, steady_plateau, monotonic_increase/decrease).
+    4. Otherwise uncertain_Profile.
+
+    "borderline_label" is appended to qc_flags when a deciding value lies
+    within borderline_margin_ratio of its threshold, or when the HoE and rHE
+    trends disagree. The rHE and rate summaries are used for this check and
+    for the text.
+    """
+    opts = dict(RESEARCH_PROFILE_DEFAULTS)
+    if options:
+        opts.update(options)
     reasoning: List[str] = []
     interpretation: List[str] = []
 
     if "too_few_cycles" in qc_flags:
         return (
             "uncertain_short_excerpt",
-            ["Too few cycles were available for a stable Profile decision."],
-            ["Treat this note cautiously because the sample is too short."],
+            ["Too few vibrato cycles were available for a profile label."],
+            ["The excerpt is too short to describe a pattern; values that could not be computed are not available."],
         )
 
-    fragmented = False
-    if np.isfinite(full_cv_hoe_percent) and full_cv_hoe_percent >= 20.0:
-        fragmented = True
-    if np.isfinite(full_cv_rate_percent) and full_cv_rate_percent >= 12.0:
-        fragmented = True
-    if "fragmented_behavior" in qc_flags:
-        fragmented = True
+    thr_e = float(opts.get("irregular_extent_roughness_percent", 15.0))
+    thr_r = float(opts.get("irregular_rate_roughness_percent", 8.0))
+    margin = float(opts.get("borderline_margin_ratio", 0.20))
 
-    if fragmented and steady_run is None:
-        reasoning.append("No clear steady core was found and variability is high.")
-        interpretation.append("The note behaves like a fragmented or multi-phase vibrato sample.")
-        return "fragmented_multiphase", reasoning, interpretation
+    def near(value: float, threshold: float) -> bool:
+        return bool(np.isfinite(value) and threshold > 0 and abs(value - threshold) <= margin * threshold)
+
+    borderline = near(extent_roughness_percent, thr_e) or near(rate_roughness_percent, thr_r)
+    irregular_e = bool(np.isfinite(extent_roughness_percent) and extent_roughness_percent >= thr_e)
+    irregular_r = bool(np.isfinite(rate_roughness_percent) and rate_roughness_percent >= thr_r)
+
+    def finish(label: str) -> Tuple[str, List[str], List[str]]:
+        if borderline and "borderline_label" not in qc_flags:
+            qc_flags.append("borderline_label")
+        if borderline:
+            interpretation.append("A deciding value is close to its threshold; the label could change with small measurement differences.")
+        return label, reasoning, interpretation
+
+    if irregular_e or irregular_r:
+        parts = []
+        if irregular_e:
+            parts.append(f"extent varies by {extent_roughness_percent:.0f} % from cycle to cycle (threshold {thr_e:.0f} %)")
+        if irregular_r:
+            parts.append(f"rate varies by {rate_roughness_percent:.0f} % from cycle to cycle (threshold {thr_r:.0f} %)")
+        reasoning.append("Cycle-to-cycle variability is high: " + "; ".join(parts) + ".")
+        interpretation.append("The vibrato is irregular from cycle to cycle; no envelope shape is assigned.")
+        return finish("fragmented_multiphase")
 
     label = hoe_summary.label
+    thr = float(opts["rise_drop_ratio"])
+    for value in (getattr(hoe_summary, "early_change", np.nan), getattr(hoe_summary, "late_change", np.nan)):
+        if np.isfinite(value) and (abs(abs(value) - thr) <= margin * thr):
+            borderline = True
+    shape_labels = {"rise_plateau_fall", "rising_to_plateau", "steady_to_release", "steady_plateau",
+                    "monotonic_increase", "monotonic_decrease"}
+    if label in shape_labels and rhe_summary is not None and rhe_summary.label not in (label, "insufficient_data", "undetermined"):
+        borderline = True
+        reasoning.append(f"The rHE trend ({PROFILE_LABEL_TEXT.get(rhe_summary.label, rhe_summary.label)}) differs from the HoE trend.")
 
-    if label == "rise_plateau_fall":
-        reasoning.append("HoE shows a clear rise, stable plateau, and later weakening.")
-        interpretation.append("The note behaves like a rise-plateau-fall vibrato pattern.")
-        return label, reasoning, interpretation
+    texts = {
+        "rise_plateau_fall": ("HoE is lower at the start and at the end than in the middle of the note.",
+                              "Extent rises, holds, then falls."),
+        "rising_to_plateau": ("HoE is lower at the start than in the middle and stays level to the end.",
+                              "Extent rises, then holds."),
+        "steady_to_release": ("HoE is level from the start and lower at the end.",
+                              "Extent holds, then falls."),
+        "steady_plateau": ("HoE stays within the plateau tolerance of its central level over at least 85 % of the analysed span.",
+                           "Extent is steady over the excerpt."),
+        "monotonic_increase": ("HoE increases from the start to the end without levelling off.",
+                               "Extent increases throughout."),
+        "monotonic_decrease": ("HoE decreases from the start to the end without levelling off.",
+                               "Extent decreases throughout."),
+    }
+    if label in texts:
+        reasoning.append(texts[label][0])
+        interpretation.append(texts[label][1])
+        out_label = "steady_plateau_excerpt" if label == "steady_plateau" else label
+    else:
+        reasoning.append("The HoE trajectory does not match one of the described patterns.")
+        interpretation.append("No single extent pattern describes this note.")
+        out_label = "uncertain_Profile"
 
-    if label == "rising_to_plateau":
-        reasoning.append("HoE rises from the beginning and then stabilizes.")
-        interpretation.append("The note behaves like a rising-to-plateau vibrato pattern.")
-        return label, reasoning, interpretation
+    if rate_summary is not None and rate_summary.label not in ("steady_plateau", "insufficient_data", "undetermined"):
+        interpretation.append(f"Rate trend: {PROFILE_LABEL_TEXT.get(rate_summary.label, rate_summary.label)}.")
+    return finish(out_label)
 
-    if label == "steady_to_release":
-        reasoning.append("HoE is stable first and weakens toward the end.")
-        interpretation.append("The note behaves like a steady-to-release vibrato pattern.")
-        return label, reasoning, interpretation
 
-    if label == "steady_plateau":
-        reasoning.append("HoE remains close to a stable central level for most of the note.")
-        interpretation.append("The note behaves like a steady plateau excerpt.")
-        return "steady_plateau_excerpt", reasoning, interpretation
-
-    if label == "monotonic_increase":
-        reasoning.append("HoE shows a sustained upward trend without a clear plateau.")
-        interpretation.append("The note behaves like a monotonic increase pattern.")
-        return label, reasoning, interpretation
-
-    if label == "monotonic_decrease":
-        reasoning.append("HoE shows a sustained downward trend without a clear plateau.")
-        interpretation.append("The note behaves like a monotonic decrease pattern.")
-        return label, reasoning, interpretation
-
-    if fragmented:
-        reasoning.append("Variability is high and the note departs from a single stable pattern.")
-        interpretation.append("The note behaves like a variable or fragmented vibrato sample.")
-        return "fragmented_multiphase", reasoning, interpretation
-
-    reasoning.append("The HoE trajectory does not support a single clear Profile.")
-    interpretation.append("The note is best described as a mixed or uncertain vibrato Profile.")
-    return "uncertain_Profile", reasoning, interpretation
+def _short_excerpt_result(
+    times: np.ndarray,
+    pitch_hz: np.ndarray,
+    filename: str,
+    opts: Dict[str, float | str | bool],
+    qc_flags: List[str],
+    reason: str,
+) -> "ResearchProfileResult":
+    """Result for an excerpt with too few vibrato cycles: label
+    uncertain_short_excerpt, QC flag too_few_cycles, every value NaN."""
+    empty_f = np.array([], dtype=float)
+    empty_i = np.array([], dtype=int)
+    try:
+        t_u, f_u = _resample_to_uniform_time(times, pitch_hz, float(opts["resample_fs"]), str(opts["resample_method"]))
+    except Exception:
+        t_u, f_u = None, None
+    if t_u is None or f_u is None:
+        t_u, f_u = empty_f, empty_f
+    nan_like = np.full_like(t_u, np.nan, dtype=float)
+    flags = list(qc_flags)
+    for flag in ("too_few_cycles",):
+        if flag not in flags:
+            flags.append(flag)
+    label, reasoning, interpretation = _assign_Profile(
+        None, None, None,
+        TrendDescriptorSummary("HoE", 0, 0, label="insufficient_data"),
+        TrendDescriptorSummary("rHE", 0, 0, label="insufficient_data"),
+        TrendDescriptorSummary("Rate", 0, 0, label="insufficient_data"),
+        np.nan, np.nan, flags, options=opts,
+    )
+    reasoning.append(reason)
+    return ResearchProfileResult(
+        filename=os.path.basename(filename) if filename else "",
+        times_uniform=t_u,
+        pitch_uniform_hz=f_u,
+        reference_pitch_hz=nan_like,
+        centered_cents=nan_like.copy(),
+        vibrato_component_cents=nan_like.copy(),
+        extrema_idx=empty_i,
+        peaks_idx=empty_i,
+        troughs_idx=empty_i,
+        cycle_index=empty_i,
+        cycle_time_s=empty_f,
+        cycle_center_time_s=empty_f,
+        rate_hz=empty_f,
+        hoe_cents=empty_f,
+        rhe_cents=empty_f,
+        local_cv_rate_percent=empty_f,
+        local_cv_hoe_percent=empty_f,
+        local_cv_rhe_percent=empty_f,
+        steady_mask=np.array([], dtype=bool),
+        hoe_trend_label="insufficient_data",
+        rhe_trend_label="insufficient_data",
+        rate_trend_label="insufficient_data",
+        profile_label=label,
+        profile_reasoning=reasoning,
+        interpretation_lines=interpretation,
+        qc_flags=flags,
+        phases=[],
+        n_full_cycles=0.0,
+        profile_confidence="not_available",
+        profile_text=PROFILE_LABEL_TEXT.get(label, label),
+        options_used=dict(opts),
+    )
 
 
 def analyze_research_profile(
@@ -1495,14 +1775,29 @@ def analyze_research_profile(
     if np.isfinite(duration_s) and duration_s < float(opts["min_note_duration_s"]):
         qc_flags.append("too_short_note")
 
-    prepared = _prepare_cycle_domain_series(times, pitch_hz, options=opts)
+    # 2.2.0: an excerpt with too few vibrato cycles returns the label
+    # uncertain_short_excerpt with the QC flag too_few_cycles and NaN values.
+    # 2.1.x raised here, so that label could never be produced.
+    try:
+        prepared = _prepare_cycle_domain_series(times, pitch_hz, options=opts)
+    except TooFewCyclesError as exc:
+        return _short_excerpt_result(times, pitch_hz, filename, opts, qc_flags, str(exc))
+
     cycle_center_time_s = prepared["cycle_center_time_s"]
     cycle_time_s = prepared["cycle_time_s"]
     rate_hz = prepared["rate_hz"]
     hoe_cents = prepared["hoe_cents"]
     rhe_cents = prepared["rhe_cents"]
 
-    if cycle_center_time_s.size < int(opts["min_cycles_for_analysis"]):
+    # Non-overlapping full cycles (rate, extent), used for every CV and for
+    # the irregularity test.
+    fc_time, fc_rate, fc_hoe = _full_cycle_series(cycle_center_time_s, cycle_time_s, hoe_cents)
+    _, _, fc_rhe = _full_cycle_series(cycle_center_time_s, cycle_time_s, rhe_cents)
+    n_full_cycles = 0.5 * float(cycle_center_time_s.size)
+    extent_roughness = _roughness_percent(fc_hoe)
+    rate_roughness = _roughness_percent(fc_rate)
+
+    if n_full_cycles < float(opts.get("min_full_cycles_for_profile", 5.0)):
         qc_flags.append("too_few_cycles")
     if np.isfinite(_safe_nanmedian(hoe_cents)) and _safe_nanmedian(hoe_cents) < float(opts["weak_vibrato_threshold_cents"]):
         qc_flags.append("weak_vibrato")
@@ -1511,8 +1806,9 @@ def analyze_research_profile(
     if steady_run is None:
         qc_flags.append("no_steady_core")
     else:
-        stable_runs = _contiguous_true_runs(steady_mask)
-        if len(stable_runs) > 1:
+        min_run = max(2, int(opts["steady_min_cycles"]))
+        long_runs = [r for r in _contiguous_true_runs(steady_mask) if (r[1] - r[0] + 1) >= min_run]
+        if len(long_runs) > 1:
             qc_flags.append("fragmented_behavior")
 
     onset_idx, release_idx, crop_flags = _detect_onset_release_candidates(cycle_center_time_s, hoe_cents, steady_run, opts)
@@ -1530,25 +1826,16 @@ def analyze_research_profile(
         onset_metrics["release_candidate_time_s"] = float(cycle_center_time_s[release_idx])
 
     hoe_summary = _build_trend_descriptor(
-        cycle_center_time_s,
-        hoe_cents,
-        "HoE",
-        steady_run=steady_run,
-        options=opts,
+        cycle_center_time_s, hoe_cents, "HoE", steady_run=steady_run, options=opts,
+        roughness_percent=extent_roughness,
     )
     rhe_summary = _build_trend_descriptor(
-        cycle_center_time_s,
-        rhe_cents,
-        "rHE",
-        steady_run=steady_run,
-        options=opts,
+        cycle_center_time_s, rhe_cents, "rHE", steady_run=steady_run, options=opts,
+        roughness_percent=_roughness_percent(fc_rhe),
     )
     rate_summary = _build_trend_descriptor(
-        cycle_center_time_s,
-        rate_hz,
-        "Rate",
-        steady_run=steady_run,
-        options=opts,
+        cycle_center_time_s, rate_hz, "Rate", steady_run=steady_run, options=opts,
+        roughness_percent=rate_roughness,
     )
 
     if hoe_summary.label == "insufficient_data":
@@ -1561,26 +1848,34 @@ def analyze_research_profile(
     full_mean_rate_hz = _safe_nanmean(rate_hz)
     full_mean_hoe_cents = _safe_nanmean(hoe_cents)
     full_mean_rhe_cents = _safe_nanmean(rhe_cents)
-    full_cv_rate_percent = _cv_percent(rate_hz)
-    full_cv_hoe_percent = _cv_percent(hoe_cents)
-    full_cv_rhe_percent = _cv_percent(rhe_cents)
+    # 2.2.0: CVs over non-overlapping full cycles. The 2.1.x rate CV used
+    # values that each averaged two overlapping periods (about 25 % too
+    # low); the HoE CV used half-cycles, whose rising and falling values
+    # alternate under a pitch glide (37 % for a perfectly regular vibrato
+    # with a 400 cents/s glide).
+    full_cv_rate_percent = _cv_percent(fc_rate)
+    full_cv_hoe_percent = _cv_percent(fc_hoe)
+    full_cv_rhe_percent = _cv_percent(fc_rhe)
 
     if steady_run is not None:
         s0, s1 = steady_run
         steady_rate = rate_hz[s0:s1 + 1]
         steady_hoe = hoe_cents[s0:s1 + 1]
         steady_rhe = rhe_cents[s0:s1 + 1]
+        _, st_rate_fc, st_hoe_fc = _full_cycle_series(cycle_center_time_s, cycle_time_s, hoe_cents, s0, s1)
+        _, _, st_rhe_fc = _full_cycle_series(cycle_center_time_s, cycle_time_s, rhe_cents, s0, s1)
     else:
         steady_rate = np.array([], dtype=float)
         steady_hoe = np.array([], dtype=float)
         steady_rhe = np.array([], dtype=float)
+        st_rate_fc = st_hoe_fc = st_rhe_fc = np.array([], dtype=float)
 
     steady_mean_rate_hz = _safe_nanmean(steady_rate)
     steady_mean_hoe_cents = _safe_nanmean(steady_hoe)
     steady_mean_rhe_cents = _safe_nanmean(steady_rhe)
-    steady_cv_rate_percent = _cv_percent(steady_rate)
-    steady_cv_hoe_percent = _cv_percent(steady_hoe)
-    steady_cv_rhe_percent = _cv_percent(steady_rhe)
+    steady_cv_rate_percent = _cv_percent(st_rate_fc)
+    steady_cv_hoe_percent = _cv_percent(st_hoe_fc)
+    steady_cv_rhe_percent = _cv_percent(st_rhe_fc)
 
     def delta_percent(full_val: float, steady_val: float) -> float:
         if not (np.isfinite(full_val) and np.isfinite(steady_val)):
@@ -1601,6 +1896,7 @@ def analyze_research_profile(
         steady_run,
         onset_idx,
         release_idx,
+        cycle_time_s=cycle_time_s,
     )
 
     profile_label, profile_reasoning, interpretation_lines = _assign_Profile(
@@ -1613,22 +1909,29 @@ def analyze_research_profile(
         full_cv_hoe_percent=full_cv_hoe_percent,
         full_cv_rate_percent=full_cv_rate_percent,
         qc_flags=qc_flags,
+        extent_roughness_percent=extent_roughness,
+        rate_roughness_percent=rate_roughness,
+        options=opts,
     )
 
     if np.isfinite(full_vs_steady_hoe_delta_percent):
         if full_vs_steady_hoe_delta_percent > 10.0:
-            interpretation_lines.append("The steady core is noticeably wider than the full-note average.")
+            interpretation_lines.append("Mean HoE in the steady core is more than 10 % above the full-note mean.")
         elif full_vs_steady_hoe_delta_percent < -10.0:
-            interpretation_lines.append("The full note contains wider fluctuations outside the steady core.")
+            interpretation_lines.append("Mean HoE in the steady core is more than 10 % below the full-note mean.")
 
     if np.isfinite(full_vs_steady_rate_delta_percent):
         if abs(full_vs_steady_rate_delta_percent) <= 5.0:
-            interpretation_lines.append("Mean vibrato rate is similar in the full note and the steady core.")
+            interpretation_lines.append("Mean vibrato rate is within 5 % in the full note and the steady core.")
         else:
-            interpretation_lines.append("Mean vibrato rate differs between the full note and the steady core.")
+            interpretation_lines.append("Mean vibrato rate differs by more than 5 % between the full note and the steady core.")
 
     seen = set()
     qc_flags = [flag for flag in qc_flags if not (flag in seen or seen.add(flag))]
+    if profile_label == "uncertain_short_excerpt":
+        confidence = "not_available"
+    else:
+        confidence = "borderline" if "borderline_label" in qc_flags else "clear"
 
     return ResearchProfileResult(
         filename=os.path.basename(filename) if filename else "",
@@ -1685,7 +1988,17 @@ def analyze_research_profile(
         interpretation_lines=interpretation_lines,
         qc_flags=qc_flags,
         phases=phases,
+        full_cycle_time_s=fc_time,
+        full_cycle_rate_hz=fc_rate,
+        full_cycle_extent_cents=fc_hoe,
+        n_full_cycles=n_full_cycles,
+        extent_roughness_percent=extent_roughness,
+        rate_roughness_percent=rate_roughness,
+        profile_confidence=confidence,
+        profile_text=PROFILE_LABEL_TEXT.get(profile_label, profile_label),
+        options_used=dict(opts),
     )
+
 
 def _primary_research_trend_descriptor(result: ResearchProfileResult) -> Tuple[str, str]:
     """
@@ -1721,6 +2034,13 @@ def research_result_to_dict(result: ResearchProfileResult) -> Dict[str, float | 
         "Research_File": result.filename,
         "Research_Mode": "research_Profile",
         "Research_ProfileLabel": result.profile_label,
+        # 2.2.0
+        "Research_ProfileText": getattr(result, "profile_text", "not_available"),
+        "Research_ProfileConfidence": getattr(result, "profile_confidence", "not_available"),
+        "Research_NFullCycles": getattr(result, "n_full_cycles", np.nan),
+        "Research_ExtentCycleToCycleVariation_%": getattr(result, "extent_roughness_percent", np.nan),
+        "Research_RateCycleToCycleVariation_%": getattr(result, "rate_roughness_percent", np.nan),
+        "Research_CV_Basis": "non_overlapping_full_cycles",
 
         "Research_HoE_Definition": RESEARCH_HOE_DESCRIPTION,
         "Research_rHE_Definition": RESEARCH_RHE_DESCRIPTION,
@@ -1778,6 +2098,8 @@ def research_result_to_dict(result: ResearchProfileResult) -> Dict[str, float | 
         "Research_ReleaseCandidate_s": result.release_candidate_time_s,
         "Research_OnsetTransitionDuration_s": result.onset_transition_duration_s,
         "Research_OnsetTransitionCycles": result.onset_transition_cycles,
+        "Research_OnsetTransitionHalfCycles": (
+            2.0 * result.onset_transition_cycles if np.isfinite(result.onset_transition_cycles) else np.nan),
         "Research_OnsetRateSlope_Hz_per_s": result.onset_rate_slope_hz_per_s,
         "Research_OnsetHoESlope_cents_per_s": result.onset_hoe_slope_cents_per_s,
         "Research_OnsetRHESlope_cents_per_s": result.onset_rhe_slope_cents_per_s,
@@ -1786,6 +2108,8 @@ def research_result_to_dict(result: ResearchProfileResult) -> Dict[str, float | 
         "Research_HoE_OnsetStrength": result.hoe_trend_summary.onset_strength if result.hoe_trend_summary else np.nan,
         "Research_HoE_ReleaseStrength": result.hoe_trend_summary.release_strength if result.hoe_trend_summary else np.nan,
         "Research_HoE_PlateauScore": result.hoe_trend_summary.plateau_score if result.hoe_trend_summary else np.nan,
+        "Research_HoE_EarlyChange": getattr(result.hoe_trend_summary, "early_change", np.nan) if result.hoe_trend_summary else np.nan,
+        "Research_HoE_LateChange": getattr(result.hoe_trend_summary, "late_change", np.nan) if result.hoe_trend_summary else np.nan,
         "Research_HoE_MonotonicityRho": result.hoe_trend_summary.monotonicity_rho if result.hoe_trend_summary else np.nan,
 
         "Research_rHE_Slope_cents_per_s": result.rhe_trend_summary.slope_per_s if result.rhe_trend_summary else np.nan,
@@ -1806,8 +2130,11 @@ def research_result_to_dict(result: ResearchProfileResult) -> Dict[str, float | 
 
 def Profile_cycles_to_dataframe(result: ResearchProfileResult) -> pd.DataFrame:
     return pd.DataFrame({
+        # One row per half-cycle. The "Cycle" names are kept for compatibility.
         "CycleIndex": result.cycle_index,
+        "HalfCycleIndex": result.cycle_index,
         "CycleCenterTime_s": result.cycle_center_time_s,
+        "HalfCycleCenterTime_s": result.cycle_center_time_s,
         "HalfCycleTime_s": result.cycle_time_s,
 
         "ResearchCycleRate_Hz": result.rate_hz,
@@ -1842,6 +2169,7 @@ def Profile_phases_to_dataframe(result: ResearchProfileResult) -> pd.DataFrame:
             "EndTime_s": ph.end_time_s,
             "Duration_s": ph.duration_s,
             "NumCycles": ph.n_cycles,
+            "NumHalfCycles": getattr(ph, "n_half_cycles", int(round(2 * ph.n_cycles))),
             "MeanRate_Hz": ph.mean_rate_hz,
             "MeanHoE_cents": ph.mean_hoe_cents,
             "MeanRHE_cents": ph.mean_rhe_cents,
@@ -1897,6 +2225,9 @@ def profile_trend_descriptors_to_dataframe(result: ResearchProfileResult) -> pd.
             "PlateauScore": item.plateau_score,
             "MonotonicityRho": item.monotonicity_rho,
             "VariabilityPercent": item.variability_percent,
+            "EarlyChange": getattr(item, "early_change", np.nan),
+            "LateChange": getattr(item, "late_change", np.nan),
+            "PlateauScoreCentral": getattr(item, "plateau_score_mid", np.nan),
             "ImportantNote": (
                 "This row is a descriptive trend descriptor only. "
                 "It is not a fitted 4PL/logistic model and does not use AIC or BIC."
@@ -2002,7 +2333,14 @@ def _fmt_plot_value(value, fmt=".2f", suffix=""):
 
 
 def _clean_label(value: str) -> str:
-    return str(value or "not_available").replace("_", " ")
+    """Descriptive wording for a label string (the label strings themselves are unchanged)."""
+    value = str(value or "not_available")
+    names = {"onset_transition": "onset transition", "steady_core": "steady core",
+             "release_transition": "release transition", "pre_steady": "before steady core",
+             "post_steady": "after steady core", "full_excerpt": "whole excerpt"}
+    if value in names:
+        return names[value]
+    return PROFILE_LABEL_TEXT.get(value, value.replace("_", " "))
 
 
 def _style_card_axis(ax, title="", xlabel="", ylabel=""):
@@ -2126,7 +2464,8 @@ def _format_qc_flags_for_plot(flags, max_flags=3):
         return "none"
 
     aliases = {
-        "fragmented_behavior": "fragmented",
+        "fragmented_behavior": "several steady stretches",
+        "borderline_label": "label near a threshold",
         "cropped_right_possible": "cropped right",
         "cropped_left_possible": "cropped left",
         "no_steady_core": "no steady core",
@@ -2167,17 +2506,17 @@ def _plot_trend(
             t[valid_obs],
             y[valid_obs],
             "o",
-            markersize=4.0,
-            alpha=0.78,
-            color="#1d3557",
-            markerfacecolor="white",
-            markeredgewidth=1.0,
-            label="Observed",
+            markersize=4.2,
+            alpha=0.95,
+            color="#e2e8f0",
+            markerfacecolor="#e2e8f0",
+            markeredgewidth=0.0,
+            label="Half-cycle values",
             zorder=3,
         )
 
     sm = _smooth_cycle_series(
-        y,
+        _trend_input_series(y, summary.target_name if summary is not None else ""),
         window_cycles=int(options["trend_savgol_window_cycles"]),
         polyorder=int(options["trend_savgol_polyorder"]),
     )
@@ -2188,73 +2527,34 @@ def _plot_trend(
 
     trim = max(0, int(options.get("trend_trim_cycles", 0)))
 
-    if tt.size > (2 * trim + 2):
-        ax.plot(
-            tt[trim:-trim],
-            yy[trim:-trim],
-            linewidth=2.35,
-            color="#f77f00",
-            label="Smoothed trend",
-            zorder=4,
-        )
-
-        if trim > 0:
-            ax.plot(
-                tt[:trim + 1],
-                yy[:trim + 1],
-                linewidth=1.25,
-                linestyle="--",
-                color="#94a3b8",
-                label="Edge zone",
-                zorder=2,
-            )
-            ax.plot(
-                tt[-trim - 1:],
-                yy[-trim - 1:],
-                linewidth=1.25,
-                linestyle="--",
-                color="#94a3b8",
-                zorder=2,
-            )
+    if trim > 0 and tt.size > (2 * trim + 3):
+        ax.plot(tt[trim:-trim], yy[trim:-trim], linewidth=2.35, color="#f77f00", label="Smoothed trend", zorder=4)
+        ax.plot(tt[:trim + 1], yy[:trim + 1], linewidth=1.25, linestyle="--", color="#94a3b8",
+                label="Edge zone (not used)", zorder=2)
+        ax.plot(tt[-trim - 1:], yy[-trim - 1:], linewidth=1.25, linestyle="--", color="#94a3b8", zorder=2)
     elif tt.size:
-        ax.plot(
-            tt,
-            yy,
-            linewidth=2.35,
-            color="#f77f00",
-            label="Smoothed trend",
-            zorder=4,
-        )
+        ax.plot(tt, yy, linewidth=2.35, color="#f77f00", label="Smoothed trend", zorder=4)
 
     if summary is not None and np.isfinite(summary.core_median):
-        ax.axhline(
-            summary.core_median,
-            linestyle="--",
-            linewidth=1.2,
-            alpha=0.82,
-            color="#4361ee",
-            label="Core median",
-            zorder=1,
-        )
+        ax.axhline(summary.core_median, linestyle="--", linewidth=1.3, alpha=0.95, color="#93c5fd",
+                   label="Median of central 40 %", zorder=1)
+        is_rate = str(summary.target_name).strip().lower().startswith("rate")
+        tol_floor = float(options.get("plateau_tol_floor_rate_hz", 0.2)) if is_rate else 3.0
+        tol = max(tol_floor, float(options["plateau_tol_ratio"]) * abs(summary.core_median))
+        ax.axhspan(summary.core_median - tol, summary.core_median + tol, color="#93c5fd", alpha=0.10,
+                   linewidth=0, label="Plateau tolerance", zorder=0)
 
     label_txt = summary.label if summary is not None else "N/A"
-    descriptor = _research_metric_description(summary.target_name if summary is not None else "")
-
-    if descriptor:
-        short_descriptor = (
-            "Research/Profile descriptor.\n"
-            "Not the same as Dynamic Extent."
-        )
-        _draw_small_note(ax, short_descriptor, x=0.03, y=0.96, fontsize=6.9)
-
     _style_card_axis(
         ax,
-        f"{title} | trend: {_clean_label(label_txt)}",
-        xlabel="Cycle center time (s)",
+        f"{title}: {_clean_label(label_txt)}",
+        xlabel="Half-cycle centre time (s)",
         ylabel=ylabel,
     )
+    if np.any(valid_obs):
+        ax.set_ylim(0.0, 1.12 * float(np.max(y[valid_obs])))
 
-    leg = ax.legend(fontsize=7.0, loc="best")
+    leg = ax.legend(fontsize=7.6, loc="upper center", bbox_to_anchor=(0.5, -0.135), ncol=3)
     _style_legend(leg)
 
 
@@ -2267,523 +2567,251 @@ def plot_research_profile_panel(
     """
     Create the optional Research Profile figure.
 
-    This page is intentionally separated from the default report. It uses
-    HoE/rHE research descriptors and should not be read as the same extent
-    shown in Final Analysis or Dynamics Analysis.
+    This page is separate from the default report. It uses the HoE/rHE
+    research descriptors, which are not the extent shown in Final Analysis
+    or Dynamics Analysis (stated once, in the figure footer).
     """
+    # 2.2.0: the smoothing and the thresholds drawn are those of the analysis.
     plot_opts = dict(RESEARCH_PROFILE_DEFAULTS)
+    plot_opts.update(getattr(result, "options_used", None) or {})
 
     base_name = os.path.basename(filename) if filename else (
         result.filename if result.filename else "Research Profile"
     )
 
-    fig = plt.figure(figsize=(18.5, 11.4), facecolor="#07111f")
+    fig = plt.figure(figsize=(18.5, 12.2), facecolor="#07111f")
     gs = GridSpec(
         2,
         3,
         figure=fig,
-        height_ratios=[1.0, 1.05],
-        hspace=0.36,
+        height_ratios=[1.0, 1.0],
+        hspace=0.50,
         wspace=0.22,
     )
 
-    fig.subplots_adjust(left=0.045, right=0.985, top=0.90, bottom=0.065)
+    fig.subplots_adjust(left=0.045, right=0.985, top=0.885, bottom=0.135)
 
-    fig.suptitle(
-        f"Vibrato Scope 2.0 - Research Profile Analysis\n{base_name}",
-        fontsize=16,
-        fontweight="bold",
-        color="#edf4ff",
-        y=0.965,
-    )
+    fig.text(0.5, 0.975, "VibratoScope - Research Profile Analysis", ha="center", va="top",
+             fontsize=17, fontweight="bold", color="#edf4ff")
+    fig.text(0.5, 0.943, str(base_name), ha="center", va="top", fontsize=11.5, color="#b7c9e6")
 
-    # Small badge near title
-    badge_ax = fig.add_axes([0.815, 0.925, 0.155, 0.038])
+    badge_ax = fig.add_axes([0.815, 0.940, 0.155, 0.034])
     badge_ax.axis("off")
     _draw_research_badge(badge_ax, "Optional research module")
 
+    fig.text(
+        0.045, 0.012,
+        "HoE and rHE are Research Profile descriptors (half-extent per half-cycle); they are not the Dynamic Extent or the Final Analysis extent. "
+        "Labels are rule-based descriptions with heuristic thresholds.",
+        ha="left", va="bottom", fontsize=8.6, color="#fbbf24",
+    )
+
     palette = {
-        "pitch": "#1d3557",
-        "vibrato": "#4361ee",
-        "peak": "#ef4444",
-        "trough": "#10b981",
-        "hoe": "#00b4d8",
+        "contour": "#cbd5e1",
+        "vibrato": "#7aa2ff",
+        "peak": "#ff6b6b",
+        "trough": "#34d399",
+        "hoe": "#22d3ee",
         "rhe": "#f77f00",
-        "rate": "#1d3557",
-        "cvhoe": "#00b4d8",
-        "cvrhe": "#f77f00",
-        "steady": "#2a9d8f",
-        "onset": "#e63946",
-        "release": "#9b5de5",
-        "muted": "#64748b",
+        "rate": "#e2e8f0",
+        "steady": "#2dd4bf",
+        "onset": "#ff6b6b",
+        "release": "#c4a1ff",
     }
 
-    # ------------------------------------------------------------------
-    # Panel A: contour + reference + extrema
-    # ------------------------------------------------------------------
-    ax1 = fig.add_subplot(gs[0, 0])
-    _add_gradient_background(ax1, color_top="#ffffff", color_bottom="#eef6ff")
-
-    ax1.plot(
-        result.times_uniform,
-        result.centered_cents,
-        color="#64748b",
-        linewidth=1.15,
-        alpha=0.78,
-        label="Centered contour",
-        zorder=2,
-    )
-    ax1.plot(
-        result.times_uniform,
-        result.vibrato_component_cents,
-        color=palette["vibrato"],
-        linewidth=1.95,
-        label="Filtered vibrato contour",
-        zorder=3,
-    )
-
-    if result.peaks_idx.size:
-        ax1.scatter(
-            result.times_uniform[result.peaks_idx],
-            result.centered_cents[result.peaks_idx],
-            s=26,
-            color=palette["peak"],
-            edgecolor="white",
-            linewidth=0.45,
-            label="Peaks",
-            zorder=5,
-        )
-
-    if result.troughs_idx.size:
-        ax1.scatter(
-            result.times_uniform[result.troughs_idx],
-            result.centered_cents[result.troughs_idx],
-            s=26,
-            color=palette["trough"],
-            edgecolor="white",
-            linewidth=0.45,
-            label="Troughs",
-            zorder=5,
-        )
-
-    ax1.axhline(
-        0.0,
-        color=palette["pitch"],
-        linestyle="--",
-        linewidth=1.0,
-        alpha=0.65,
-        zorder=1,
-    )
-
-    _style_card_axis(
-        ax1,
-        "Contour relative to intended middle line and extrema",
-        xlabel="Time (s)",
-        ylabel="Cents relative to intended middle line",
-    )
-
-    leg1 = ax1.legend(fontsize=7.2, loc="best")
-    _style_legend(leg1)
-
-    # ------------------------------------------------------------------
-    # Panel B: HoE / rHE time series
-    # ------------------------------------------------------------------
-    ax2 = fig.add_subplot(gs[0, 1])
-    _add_gradient_background(ax2, color_top="#ffffff", color_bottom="#f8fbff")
+    n_half = int(np.asarray(result.cycle_center_time_s).size)
+    if n_half == 0:
+        ax = fig.add_subplot(gs[:, :])
+        ax.set_facecolor("#0a1728")
+        ax.axis("off")
+        msg = "Too few vibrato cycles for a Research Profile.\n" + "\n".join(result.profile_reasoning[:2])
+        ax.text(0.5, 0.5, msg, ha="center", va="center", fontsize=14, color="#edf4ff", transform=ax.transAxes)
+        if save_path is None:
+            save_path = "research_Profile_analysis.png"
+        fig.savefig(save_path, dpi=300, bbox_inches="tight", facecolor=fig.get_facecolor())
+        if show_figure:
+            plt.show()
+        else:
+            plt.close(fig)
+        return save_path
 
     tcyc = np.asarray(result.cycle_center_time_s, dtype=float)
+    half_dt = 0.5 * np.asarray(result.cycle_time_s, dtype=float) if np.asarray(result.cycle_time_s).size == tcyc.size else np.zeros_like(tcyc)
+
+    def below_legend(ax, ncol, y=-0.135):
+        leg = ax.legend(fontsize=7.8, loc="upper center", bbox_to_anchor=(0.5, y), ncol=ncol)
+        _style_legend(leg)
+
+    # ------------------------------------------------------------------
+    # Panel A: contour relative to the middle line, and extrema
+    # ------------------------------------------------------------------
+    ax1 = fig.add_subplot(gs[0, 0])
+    ax1.set_facecolor("#0a1728")
+    tu = np.asarray(result.times_uniform, dtype=float)
+    ax1.plot(tu, result.centered_cents, color=palette["contour"], linewidth=1.2, alpha=0.95,
+             label="F0 contour (unfiltered)", zorder=3)
+    ax1.plot(tu, result.vibrato_component_cents, color=palette["vibrato"], linewidth=1.3, alpha=0.9,
+             linestyle="--", label="Band-passed contour (detection only)", zorder=2)
+    if result.peaks_idx.size:
+        ax1.scatter(tu[result.peaks_idx], result.centered_cents[result.peaks_idx], s=24, color=palette["peak"],
+                    edgecolor="white", linewidth=0.4, label="Peaks", zorder=5)
+    if result.troughs_idx.size:
+        ax1.scatter(tu[result.troughs_idx], result.centered_cents[result.troughs_idx], s=24, color=palette["trough"],
+                    edgecolor="white", linewidth=0.4, label="Troughs", zorder=5)
+    ax1.axhline(0.0, color="#94a3b8", linestyle=":", linewidth=1.0, zorder=1)
+    if tu.size > 2:
+        edge = min(0.5 / max(float(plot_opts.get("bandpass_low_hz", 2.0)), 0.5), 0.15 * float(tu[-1] - tu[0]))
+        ax1.axvspan(float(tu[0]), float(tu[0]) + edge, color="#94a3b8", alpha=0.14, linewidth=0,
+                    label="Filter edge zone", zorder=0)
+        ax1.axvspan(float(tu[-1]) - edge, float(tu[-1]), color="#94a3b8", alpha=0.14, linewidth=0, zorder=0)
+    _style_card_axis(ax1, "F0 contour and detected extrema", xlabel="Time (s)",
+                     ylabel="Cents re. local middle line")
+    below_legend(ax1, 3)
+
+    # ------------------------------------------------------------------
+    # Panel B: HoE / rHE per half-cycle
+    # ------------------------------------------------------------------
+    ax2 = fig.add_subplot(gs[0, 1])
+    ax2.set_facecolor("#0a1728")
     hoe = np.asarray(result.hoe_cents, dtype=float)
     rhe = np.asarray(result.rhe_cents, dtype=float)
-
     valid_hoe = np.isfinite(tcyc) & np.isfinite(hoe)
     valid_rhe = np.isfinite(tcyc) & np.isfinite(rhe)
+    ax2.plot(tcyc[valid_hoe], hoe[valid_hoe], color=palette["hoe"], linewidth=2.2, marker="o", markersize=3.6,
+             label="HoE (half peak-to-trough)", zorder=3)
+    ax2.plot(tcyc[valid_rhe], rhe[valid_rhe], color=palette["rhe"], linewidth=1.5, linestyle="--", marker="s",
+             markersize=4.4, markerfacecolor="none", label="rHE (re. middle line)", zorder=4)
 
-    ax2.plot(
-        tcyc[valid_rhe],
-        rhe[valid_rhe],
-        color=palette["rhe"],
-        linewidth=1.85,
-        linestyle="--",
-        alpha=0.88,
-        label=RESEARCH_RHE_LABEL,
-        zorder=2,
-    )
-
-    ax2.scatter(
-        tcyc[valid_rhe],
-        rhe[valid_rhe],
-        s=28,
-        facecolors="none",
-        edgecolors=palette["rhe"],
-        marker="s",
-        linewidths=0.9,
-        zorder=4,
-    )
-
-    ax2.plot(
-        tcyc[valid_hoe],
-        hoe[valid_hoe],
-        color=palette["hoe"],
-        linewidth=2.55,
-        alpha=1.0,
-        marker="o",
-        markersize=3.8,
-        markerfacecolor=palette["hoe"],
-        markeredgecolor="white",
-        markeredgewidth=0.45,
-        label=RESEARCH_HOE_LABEL,
-        zorder=3,
-    )
-
-    if np.any(result.steady_mask):
-        for s, e in _contiguous_true_runs(result.steady_mask):
-            ax2.axvspan(
-                result.cycle_center_time_s[s],
-                result.cycle_center_time_s[e],
-                color=palette["steady"],
-                alpha=0.12,
-                linewidth=0,
-                zorder=1,
-            )
-
+    first_span = True
+    for s, e in _contiguous_true_runs(result.steady_mask):
+        ax2.axvspan(tcyc[s] - half_dt[s], tcyc[e] + half_dt[e], color=palette["steady"], alpha=0.22, linewidth=0,
+                    label="Locally steady" if first_span else None, zorder=1)
+        first_span = False
     if np.isfinite(result.onset_candidate_time_s):
-        ax2.axvline(
-            result.onset_candidate_time_s,
-            color=palette["onset"],
-            linestyle="--",
-            linewidth=1.1,
-            alpha=0.88,
-            zorder=5,
-        )
-
+        ax2.axvline(result.onset_candidate_time_s, color=palette["onset"], linestyle="--", linewidth=1.3,
+                    label="Onset candidate", zorder=5)
     if np.isfinite(result.release_candidate_time_s):
-        ax2.axvline(
-            result.release_candidate_time_s,
-            color=palette["release"],
-            linestyle="--",
-            linewidth=1.1,
-            alpha=0.88,
-            zorder=5,
-        )
-
-    try:
-        overlap_mask = np.isfinite(hoe) & np.isfinite(rhe)
-        if np.sum(overlap_mask) >= 3 and np.allclose(
-            hoe[overlap_mask],
-            rhe[overlap_mask],
-            rtol=0.02,
-            atol=1.0,
-        ):
-            _draw_small_note(
-                ax2,
-                "rHE nearly overlaps HoE in this note.\nBoth are research descriptors.",
-                x=0.03,
-                y=0.96,
-                fontsize=7.0,
-            )
-    except Exception:
-        pass
-
-    _draw_small_note(
-        ax2,
-        "HoE/rHE are research descriptors,\nnot Dynamic Extent.",
-        x=0.03,
-        y=0.12,
-        fontsize=7.0,
-    )
-
-    _style_card_axis(
-        ax2,
-        "HoE and rHE time series | steady core shaded",
-        xlabel="Cycle center time (s)",
-        ylabel="Research half-extent descriptor (cents)",
-    )
-
-    leg2 = ax2.legend(fontsize=7.1, loc="best")
-    _style_legend(leg2)
+        ax2.axvline(result.release_candidate_time_s, color=palette["release"], linestyle="--", linewidth=1.3,
+                    label="Release candidate", zorder=5)
+    _style_card_axis(ax2, "HoE and rHE per half-cycle", xlabel="Half-cycle centre time (s)",
+                     ylabel="Half-extent (cents)")
+    if np.any(valid_hoe):
+        ax2.set_ylim(0.0, 1.12 * float(max(np.max(hoe[valid_hoe]), np.max(rhe[valid_rhe]) if np.any(valid_rhe) else 0.0)))
+    below_legend(ax2, 3)
 
     # ------------------------------------------------------------------
-    # Panel C: local CV and steady detection
+    # Panel C: local CV and thresholds of the steadiness test
     # ------------------------------------------------------------------
     ax3 = fig.add_subplot(gs[0, 2])
-    _add_gradient_background(ax3, color_top="#ffffff", color_bottom="#fbf8ff")
-
-    ax3.plot(
-        result.cycle_center_time_s,
-        result.local_cv_rate_percent,
-        color=palette["rate"],
-        linewidth=2.0,
-        label="Local CV research rate",
-        zorder=3,
-    )
-    ax3.plot(
-        result.cycle_center_time_s,
-        result.local_cv_hoe_percent,
-        color=palette["cvhoe"],
-        linewidth=2.0,
-        label="Local CV HoE",
-        zorder=4,
-    )
-    ax3.plot(
-        result.cycle_center_time_s,
-        result.local_cv_rhe_percent,
-        color=palette["cvrhe"],
-        linewidth=2.0,
-        label="Local CV rHE",
-        zorder=5,
-    )
-
-    if np.any(result.steady_mask):
-        y_candidates = [
-            np.nanmax(result.local_cv_hoe_percent) if np.any(np.isfinite(result.local_cv_hoe_percent)) else np.nan,
-            np.nanmax(result.local_cv_rhe_percent) if np.any(np.isfinite(result.local_cv_rhe_percent)) else np.nan,
-            np.nanmax(result.local_cv_rate_percent) if np.any(np.isfinite(result.local_cv_rate_percent)) else np.nan,
-        ]
-        ymax = np.nanmax(y_candidates)
-        if not np.isfinite(ymax) or ymax <= 0:
-            ymax = 1.0
-
-        stable_band = np.where(result.steady_mask, 1.0, np.nan)
-        ax3.fill_between(
-            result.cycle_center_time_s,
-            0,
-            stable_band * ymax,
-            color=palette["steady"],
-            alpha=0.10,
-            label="Steady mask",
-            zorder=1,
-        )
-
-    _style_card_axis(
-        ax3,
-        "Local variability and steady-core detection",
-        xlabel="Cycle center time (s)",
-        ylabel="Local CV (%)",
-    )
-
-    leg3 = ax3.legend(fontsize=7.1, loc="best")
-    _style_legend(leg3)
+    ax3.set_facecolor("#0a1728")
+    series = [
+        ("Rate", result.local_cv_rate_percent, palette["rate"], float(plot_opts["steady_max_cv_rate_percent"])),
+        ("HoE (cycle mean)", result.local_cv_hoe_percent, palette["hoe"], float(plot_opts["steady_max_cv_hoe_percent"])),
+        ("rHE", result.local_cv_rhe_percent, palette["rhe"], float(plot_opts["steady_max_cv_rhe_percent"])),
+    ]
+    ymax = 0.0
+    for name, values, color, thr in series:
+        values = np.asarray(values, dtype=float)
+        ax3.plot(tcyc, values, color=color, linewidth=2.0, label=f"{name} (limit {thr:g} %)", zorder=3)
+        ax3.axhline(thr, color=color, linewidth=1.0, linestyle=":", alpha=0.9, zorder=2)
+        if np.any(np.isfinite(values)):
+            ymax = max(ymax, float(np.nanmax(values)))
+        ymax = max(ymax, thr)
+    ax3.set_ylim(0.0, 1.15 * ymax)
+    first_span = True
+    for s, e in _contiguous_true_runs(result.steady_mask):
+        ax3.axvspan(tcyc[s] - half_dt[s], tcyc[e] + half_dt[e], color=palette["steady"], alpha=0.22, linewidth=0,
+                    label="Locally steady" if first_span else None, zorder=1)
+        first_span = False
+    win = int(plot_opts.get("steady_window_cycles", 5))
+    _style_card_axis(ax3, f"Local CV over {win} half-cycles (dotted: steadiness limits)",
+                     xlabel="Half-cycle centre time (s)", ylabel="Local CV (%)")
+    below_legend(ax3, 2)
 
     # ------------------------------------------------------------------
-    # Panel D: HoE trend summary
+    # Panels D, E: trends
     # ------------------------------------------------------------------
     ax4 = fig.add_subplot(gs[1, 0])
-    _add_gradient_background(ax4, color_top="#ffffff", color_bottom="#eefcff")
+    ax4.set_facecolor("#0a1728")
+    _plot_trend(ax4, result.cycle_center_time_s, result.hoe_cents, result.hoe_trend_summary,
+                "HoE trend", "HoE (cents)", plot_opts)
 
-    _plot_trend(
-        ax4,
-        result.cycle_center_time_s,
-        result.hoe_cents,
-        result.hoe_trend_summary,
-        "HoE descriptive trend",
-        "HoE research half-extent (cents)",
-        plot_opts,
-    )
-
-    # ------------------------------------------------------------------
-    # Panel E: rHE trend summary
-    # ------------------------------------------------------------------
     ax5 = fig.add_subplot(gs[1, 1])
-    _add_gradient_background(ax5, color_top="#ffffff", color_bottom="#fff9f2")
-
-    _plot_trend(
-        ax5,
-        result.cycle_center_time_s,
-        result.rhe_cents,
-        result.rhe_trend_summary,
-        "rHE descriptive trend",
-        "rHE relative research half-extent (cents)",
-        plot_opts,
-    )
+    ax5.set_facecolor("#0a1728")
+    _plot_trend(ax5, result.cycle_center_time_s, result.rhe_cents, result.rhe_trend_summary,
+                "rHE trend", "rHE (cents)", plot_opts)
 
     # ------------------------------------------------------------------
-    # Panel F: clean research summary card
+    # Panel F: summary card
     # ------------------------------------------------------------------
     ax6 = fig.add_subplot(gs[1, 2])
-    _add_gradient_background(ax6, color_top="#ffffff", color_bottom="#f7fbff")
+    ax6.set_facecolor("#0a1728")
     ax6.axis("off")
     ax6.set_xlim(0, 1)
     ax6.set_ylim(0, 1)
 
-    ax6.text(
-        0.05,
-        0.965,
-        "Research Profile Summary",
-        transform=ax6.transAxes,
-        ha="left",
-        va="top",
-        fontsize=11.0,
-        fontweight="bold",
-        color="#edf4ff",
-    )
+    ax6.text(0.0, 1.0, "Research Profile summary", transform=ax6.transAxes, ha="left", va="top",
+             fontsize=11.5, fontweight="bold", color="#edf4ff")
 
+    confidence = getattr(result, "profile_confidence", "not_available")
     key_rows = [
-        ["Mode", "research / profile"],
-        ["Profile", _clean_label(result.profile_label)],
+        ["Profile", _clean_label(result.profile_label) + (" (borderline)" if confidence == "borderline" else "")],
         ["HoE trend", _clean_label(result.hoe_trend_label)],
         ["rHE trend", _clean_label(result.rhe_trend_label)],
         ["Rate trend", _clean_label(result.rate_trend_label)],
-        ["Full mean HoE", _fmt_plot_value(result.full_mean_hoe_cents, ".2f", " cents")],
-        ["Full mean rHE", _fmt_plot_value(result.full_mean_rhe_cents, ".2f", " cents")],
-        ["Steady mean HoE", _fmt_plot_value(result.steady_mean_hoe_cents, ".2f", " cents")],
-        ["Steady mean rHE", _fmt_plot_value(result.steady_mean_rhe_cents, ".2f", " cents")],
-        ["Full vs steady HoE", _fmt_plot_value(result.full_vs_steady_hoe_delta_percent, ".2f", "%")],
-        ["Full vs steady rHE", _fmt_plot_value(result.full_vs_steady_rhe_delta_percent, ".2f", "%")],
+        ["Full cycles analysed", _fmt_plot_value(getattr(result, "n_full_cycles", np.nan), ".1f")],
+        ["Mean rate", _fmt_plot_value(result.full_mean_rate_hz, ".2f", " Hz")],
+        ["Mean HoE / rHE", f"{_fmt_plot_value(result.full_mean_hoe_cents, '.1f')} / {_fmt_plot_value(result.full_mean_rhe_cents, '.1f', ' cents')}"],
+        ["CV rate / HoE (full cycles)", f"{_fmt_plot_value(result.full_cv_rate_percent, '.1f')} / {_fmt_plot_value(result.full_cv_hoe_percent, '.1f', ' %')}"],
+        ["Cycle-to-cycle variation, rate / extent",
+         f"{_fmt_plot_value(getattr(result, 'rate_roughness_percent', np.nan), '.1f')} / {_fmt_plot_value(getattr(result, 'extent_roughness_percent', np.nan), '.1f', ' %')}"],
+        ["Steady-core mean HoE / rHE", f"{_fmt_plot_value(result.steady_mean_hoe_cents, '.1f')} / {_fmt_plot_value(result.steady_mean_rhe_cents, '.1f', ' cents')}"],
+        ["Steady core minus full note, HoE", _fmt_plot_value(result.full_vs_steady_hoe_delta_percent, "+.1f", " %")],
     ]
 
-    table_ax = ax6.inset_axes([0.05, 0.515, 0.90, 0.380])
+    table_ax = ax6.inset_axes([0.0, 0.47, 1.0, 0.47])
     table_ax.axis("off")
-
-    tbl = table_ax.table(
-        cellText=key_rows,
-        colLabels=["Metric", "Value"],
-        loc="upper left",
-        cellLoc="left",
-        colLoc="left",
-        bbox=[0, 0, 1, 1],
-    )
-
+    tbl = table_ax.table(cellText=key_rows, colLabels=["Measure", "Value"], loc="upper left", cellLoc="left",
+                         colLoc="left", bbox=[0, 0, 1, 1], colWidths=[0.47, 0.53])
     tbl.auto_set_font_size(False)
-    tbl.set_fontsize(6.85)
-
+    tbl.set_fontsize(8.0)
     for (row, col), cell in tbl.get_celld().items():
         cell.set_edgecolor("#365f8a")
         cell.set_linewidth(0.65)
-
         if row == 0:
             cell.set_facecolor("#1e3a5f")
             cell.set_text_props(fontweight="bold", color="#edf4ff")
         else:
             cell.set_facecolor("#0b1a2e" if row % 2 == 1 else "#10243a")
-            if col == 1:
-                cell.set_text_props(color="#dbeafe", fontweight="bold")
-            else:
-                cell.set_text_props(color="#b7c9e6")
+            cell.set_text_props(color="#edf4ff", fontweight="bold" if col == 1 else "normal")
 
-    # QC flags are displayed outside the table to avoid clipping.
     qc_display = _format_qc_flags_for_plot(result.qc_flags)
-
-    ax6.text(
-        0.05,
-        0.485,
-        f"QC: {qc_display}",
-        transform=ax6.transAxes,
-        ha="left",
-        va="top",
-        fontsize=6.95,
-        color="#edf4ff",
-        bbox=dict(
-            boxstyle="round,pad=0.24",
-            facecolor="#0b1a2e",
-            edgecolor="#365f8a",
-            alpha=0.98,
-        ),
-        zorder=5,
-    )
+    ax6.text(0.0, 0.445, f"QC flags: {qc_display}", transform=ax6.transAxes, ha="left", va="top",
+             fontsize=8.2, color="#edf4ff")
 
     interpretation_lines = []
-
-    interpretation_lines.append(
-        "HoE/rHE are research-only descriptors and should not be read as Dynamic Extent."
-    )
-
     if result.interpretation_lines:
         interpretation_lines.extend(result.interpretation_lines[:3])
-
     if result.profile_reasoning:
         interpretation_lines.extend(result.profile_reasoning[:2])
-
-    interpretation_text = _wrap_bullets(
-        interpretation_lines,
-        width=70,
-        max_bullets=4,
-        max_lines=8,
-    )
-
-    interp_ax = ax6.inset_axes([0.05, 0.225, 0.90, 0.220])
-    interp_ax.axis("off")
-    interp_ax.text(
-        0.00,
-        1.00,
-        "Research interpretation",
-        transform=interp_ax.transAxes,
-        ha="left",
-        va="top",
-        fontsize=8.4,
-        fontweight="bold",
-        color="#edf4ff",
-    )
-    interp_ax.text(
-        0.00,
-        0.78,
-        interpretation_text,
-        transform=interp_ax.transAxes,
-        ha="left",
-        va="top",
-        fontsize=7.0,
-        color="#edf4ff",
-        linespacing=1.13,
-        bbox=dict(
-            boxstyle="round,pad=0.32",
-            facecolor="#0b1a2e",
-            edgecolor="#365f8a",
-            alpha=0.98,
-        ),
-    )
+    interpretation_text = _wrap_bullets(interpretation_lines, width=78, max_bullets=5, max_lines=8) or "not available"
+    ax6.text(0.0, 0.395, "Description", transform=ax6.transAxes, ha="left", va="top", fontsize=9.0,
+             fontweight="bold", color="#edf4ff")
+    ax6.text(0.0, 0.345, interpretation_text, transform=ax6.transAxes, ha="left", va="top", fontsize=8.1,
+             color="#edf4ff", linespacing=1.18)
 
     phase_lines = []
     for ph in result.phases[:3]:
         phase_lines.append(
-            f"{_clean_label(ph.name)}: {ph.n_cycles} cycles | "
-            f"rate {_fmt_plot_value(ph.mean_rate_hz, '.2f', ' Hz')} | "
-            f"HoE {_fmt_plot_value(ph.mean_hoe_cents, '.2f', ' c')}"
+            f"{_clean_label(ph.name)}: {_fmt_plot_value(ph.n_cycles, '.1f')} cycles, "
+            f"rate {_fmt_plot_value(ph.mean_rate_hz, '.2f', ' Hz')}, "
+            f"HoE {_fmt_plot_value(ph.mean_hoe_cents, '.1f', ' cents')}"
         )
-
-    if phase_lines:
-        phase_text = _wrap_bullets(
-            phase_lines,
-            width=70,
-            max_bullets=3,
-            max_lines=5,
-        )
-    else:
-        phase_text = "• No phase summary available."
-
-    phase_ax = ax6.inset_axes([0.05, 0.070, 0.90, 0.135])
-    phase_ax.axis("off")
-    phase_ax.text(
-        0.00,
-        1.00,
-        "Phase summary",
-        transform=phase_ax.transAxes,
-        ha="left",
-        va="top",
-        fontsize=8.3,
-        fontweight="bold",
-        color="#edf4ff",
-    )
-    phase_ax.text(
-        0.00,
-        0.74,
-        phase_text,
-        transform=phase_ax.transAxes,
-        ha="left",
-        va="top",
-        fontsize=6.9,
-        color="#dbeafe",
-        linespacing=1.10,
-    )
-
-    ax6.text(
-        0.05,
-        0.030,
-        "This optional page is intended for research experts and Profile inspection.",
-        transform=ax6.transAxes,
-        ha="left",
-        va="bottom",
-        fontsize=6.7,
-        color="#b7c9e6",
-    )
+    phase_text = _wrap_bullets(phase_lines, width=78, max_bullets=3, max_lines=4) if phase_lines else "not available"
+    ax6.text(0.0, 0.085, "Phases", transform=ax6.transAxes, ha="left", va="top", fontsize=9.0,
+             fontweight="bold", color="#edf4ff")
+    ax6.text(0.0, 0.035, phase_text, transform=ax6.transAxes, ha="left", va="top", fontsize=8.1,
+             color="#edf4ff", linespacing=1.15)
 
     if save_path is None:
         save_path = "research_Profile_analysis.png"

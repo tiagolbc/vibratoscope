@@ -1,7 +1,11 @@
 # filters.py
 
+import logging
+
 import numpy as np
 from scipy.signal import butter, filtfilt, medfilt
+
+_LOG = logging.getLogger(__name__)
 
 ########################################
 # INTERNAL HELPERS
@@ -57,7 +61,9 @@ def filter_pitch_outliers(
     method="mad",
     window_size=None,
     min_valid_points=5,
-    debug=False
+    debug=False,
+    times=None,
+    max_outlier_run_s=0.25
 ):
     """
     Filter pitch outliers.
@@ -76,7 +82,18 @@ def filter_pitch_outliers(
     min_valid_points : int
         Minimum number of valid pitch points required.
     debug : bool
-        If True, prints summary information.
+        If True, a summary is written to the module logger (level DEBUG).
+    times : array-like or None
+        Frame times in seconds. When given (2.2.0), a run of consecutive
+        frames outside the global MAD window that lasts longer than
+        ``max_outlier_run_s`` is kept: a sustained stretch at another pitch
+        is another note (or a long glide), not an outlier, and the global
+        rule used to delete it whole (a second note 400 cents away, for
+        example). Runs whose median lies within 6 % of an integer multiple
+        or fraction (2, 3, 1/2, 1/3) of the global median are still
+        removed, because they are octave or harmonic tracking errors.
+    max_outlier_run_s : float
+        Longest run treated as an outlier when ``times`` is given.
 
     Returns
     -------
@@ -91,7 +108,7 @@ def filter_pitch_outliers(
 
     if n_valid < int(min_valid_points):
         if debug:
-            print(f"Warning: Only {n_valid} valid pitch points before filtering. Returning original array.")
+            _LOG.debug("Only %d valid pitch points before filtering; array returned unchanged.", n_valid)
         return filtered
 
     method = str(method).strip().lower()
@@ -138,19 +155,41 @@ def filter_pitch_outliers(
 
         if mad == 0:
             if debug:
-                print("Warning: MAD is zero. No outlier filtering applied.")
+                _LOG.debug("MAD is zero; no outlier filtering applied.")
             return filtered
 
         lower_bound = median_val - threshold * mad
         upper_bound = median_val + threshold * mad
 
         keep = np.isfinite(x) & (x >= lower_bound) & (x <= upper_bound) & (x > 0)
+        if times is not None:
+            t = _as_float_array(times)
+            if t.size == x.size:
+                out = valid_global & ~keep
+                edges = np.flatnonzero(np.diff(np.concatenate([[0], out.astype(int), [0]])))
+                runs = []
+                for start, stop in zip(edges[::2], edges[1::2]):
+                    # A vibrato cycle of another note can dip into the window
+                    # for a few frames; such short returns do not end the run.
+                    if runs and (t[start] - t[runs[-1][1] - 1]) <= 0.5 * float(max_outlier_run_s):
+                        runs[-1][1] = stop
+                    else:
+                        runs.append([start, stop])
+                for start, stop in runs:
+                    duration = t[stop - 1] - t[start]
+                    if not (np.isfinite(duration) and duration > float(max_outlier_run_s)):
+                        continue
+                    inside = out[start:stop]
+                    ratio = float(np.median(x[start:stop][inside])) / median_val
+                    harmonic = any(abs(ratio / k - 1.0) < 0.06 for k in (2.0, 3.0, 0.5, 1.0 / 3.0))
+                    if not harmonic:
+                        keep[start:stop] |= inside
         filtered = np.where(keep, x, np.nan)
 
     if debug:
         valid_after = int(np.sum(np.isfinite(filtered) & (filtered > 0)))
-        print(f"Pitch filtering: {n_valid} valid points before, {valid_after} after "
-              f"(method={method}, threshold={threshold})")
+        _LOG.debug("Pitch filtering: %d valid points before, %d after (method=%s, threshold=%s)",
+                   n_valid, valid_after, method, threshold)
 
     return filtered
 

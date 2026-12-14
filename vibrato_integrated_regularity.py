@@ -37,11 +37,34 @@ Interpretation principle
 Missing metrics are not automatically treated as bad. For example, if raw audio
 is unavailable and AM/FM phase locking cannot be estimated, the AM/FM component
 is simply omitted and the remaining weights are redistributed.
+
+VibratoScope 2.2.0
+------------------
+The paragraph above describes the 2.0.3 / 2.1 definition, kept unchanged in
+_analyze_integrated_legacy for dynamics results of those versions (option
+corefm_definition = "2.0.3" of the GUI).  For a dynamics result of 2.2 the
+layer is computed by _analyze_integrated_2_2:
+
+- Core FM = 0.25 dynamic stability + 0.20 nonlinear regularity + 0.10
+  phase-slip continuity + 0.45 rolling consistency.  The weights are a
+  convention.  All four components are required: a missing one gives NaN and
+  a note, never a reweighted sum.  The sum without nonlinear regularity is
+  exported under its own key (Integrated_CoreFMThreeComponentIndex).
+- No vibrato detected gives NaN and the label "no_vibrato_detected".
+- Dynamic stability and rolling consistency are computed here from the
+  edge-trimmed rate and half-extent tracks.
+- There is no cap on the index and no fallback phase path.
+- Excursion balance and AM/FM phase locking are descriptors outside every
+  index; AM/FM locking is reported only when amplitude modulation is
+  measurable.  The Extended index and Integrated_RegularityIndex are kept as
+  keys and equal Core FM.
+- Several regions are scored one by one and combined by duration
+  (analyze_integrated_vibrato_regularity_regions).
 """
 
 import os
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -262,6 +285,24 @@ class IntegratedRegularityResult:
 
     notes: List[str] = field(default_factory=list)
     feedback_lines: List[str] = field(default_factory=list)
+
+    # 2.2.0
+    definitions_version: str = "2.1"
+    vibrato_detected: bool = True
+    # Sum of dynamic stability, phase-slip continuity and rolling consistency
+    # with their Core FM weights renormalized (no nonlinear regularity).
+    core_fm_three_component_index: float = np.nan
+    core_fm_note: str = ""
+    # CVs over all samples with vibrato, used by the 2.2 dynamic stability.
+    dynamic_stability_cv_rate_percent: float = np.nan
+    dynamic_stability_cv_extent_percent: float = np.nan
+    am_component_sd_db: float = np.nan
+    am_measurable: bool = False
+    regions_total: int = 1
+    regions_scored: int = 1
+    scored_duration_s: float = np.nan
+    region_core_fm: List[float] = field(default_factory=list)
+    region_durations_s: List[float] = field(default_factory=list)
 
 
 # -----------------------------------------------------------------------------
@@ -860,10 +901,17 @@ def compute_rolling_upper_lower_excursion(
     window_s: float = 0.50,
     step_s: float = 0.10,
     min_valid_fraction: float = 0.50,
+    require_both_extrema: bool = False,
 ) -> Dict[str, np.ndarray]:
     """
     Compute rolling upper/lower excursion balance around the de-drifted
     vibrato midline.
+
+    require_both_extrema (2.2.0): a window gives values only when it holds
+    at least one peak and one trough, so upper and lower are always means of
+    extrema.  With False (2.0.3) a side without an extremum is replaced by
+    the mean of the samples on that side, which is a different quantity
+    (2/pi of the peak for a sinusoid).
 
     This is intentionally different from dynamic_extent_cents:
     - dynamic_extent_cents is a continuous envelope magnitude;
@@ -953,10 +1001,16 @@ def compute_rolling_upper_lower_excursion(
             upper_vals = upper_vals[np.isfinite(upper_vals) & (upper_vals > 0)]
             lower_vals = lower_vals[np.isfinite(lower_vals) & (lower_vals > 0)]
 
-            if upper_vals.size == 0:
-                upper_vals = xv[xv > 0]
-            if lower_vals.size == 0:
-                lower_vals = np.abs(xv[xv < 0])
+            if require_both_extrema:
+                if upper_vals.size == 0 or lower_vals.size == 0:
+                    upper_vals = lower_vals = np.array([], dtype=float)
+            else:
+                if upper_vals.size == 0:
+                    upper_vals = xv[xv > 0]
+                if lower_vals.size == 0:
+                    lower_vals = np.abs(xv[xv < 0])
+        elif require_both_extrema:
+            upper_vals = lower_vals = np.array([], dtype=float)
         else:
             upper_vals = xv[xv > 0]
             lower_vals = np.abs(xv[xv < 0])
@@ -1057,12 +1111,17 @@ def _apply_fragmentation_consistency_cap(
 # Main integrated analysis
 # -----------------------------------------------------------------------------
 
-def analyze_integrated_vibrato_regularity(
+def _analyze_integrated_legacy(
     dynamics_result: Any,
     regularity_result: Optional[Any] = None,
     options: Optional[Dict[str, float | str | bool]] = None,
 ) -> IntegratedRegularityResult:
-    """Compute the integrated regularity layer from dynamics + regularity outputs."""
+    """Integrated layer with the 2.0.3 / 2.1 definitions, unchanged.
+
+    Used for dynamics results that are not of version 2.2 (the GUI option
+    corefm_definition = "2.0.3" or "2.0.3+period_sync"), so that published
+    values are reproduced.  Its known limits are listed in
+    CORRECTIONS (2.2.0); new work should use the 2.2 definitions."""
     opts = dict(INTEGRATED_REGULARITY_DEFAULTS)
     if options:
         opts.update(options)
@@ -1617,6 +1676,787 @@ def _build_feedback_lines(
 
 
 # -----------------------------------------------------------------------------
+# VibratoScope 2.2.0 definitions
+# -----------------------------------------------------------------------------
+#
+# The functions below are used when the dynamics result carries
+# definitions_version "2.2..." (vibrato_dynamics with dynamics_2_2_corrections).
+# A result of the 2.0.3 / 2.1 dynamics is still scored by
+# _analyze_integrated_legacy, which reproduces the published 2.0.3 values.
+
+# Weights of the four Core FM components.  They are a convention of the
+# index (unchanged since 2.0.3); they were not derived from data.
+CORE_FM_WEIGHTS: Dict[str, float] = {
+    "dynamic_stability": 0.25,
+    "nonlinear_regularity": 0.20,
+    "phase_slip_continuity": 0.10,
+    "rolling_consistency": 0.45,
+}
+
+# One set of label thresholds for the desktop and the web Core FM (2.2.0).
+CORE_FM_LABEL_THRESHOLDS: Tuple[Tuple[float, str], ...] = (
+    (85.0, "high_regularity"),
+    (70.0, "moderately_high_regularity"),
+    (55.0, "moderate_regularity"),
+    (40.0, "low_to_moderate_regularity"),
+)
+
+INTEGRATED_2_2_DEFAULTS: Dict[str, float | str | bool] = {
+    # auto: by dynamics_result.definitions_version; "2.2" or "legacy" force one.
+    "integrated_definition": "auto",
+    # Window-to-window change is always measured between two windows this far
+    # apart, whatever the step between reported windows.
+    "rolling_delta_lag_s": 0.10,
+    # AM/FM phase locking is reported only when the AM component of the RMS
+    # envelope has at least this standard deviation (dB) where vibrato is present.
+    "am_min_sd_db": 0.10,
+    # Fewest samples with vibrato needed for the whole-excerpt CVs.
+    "min_present_samples": 20,
+}
+
+DUPLICATE_KEYS_NOTE = (
+    "Identical values under several keys (kept for older readers): "
+    "Integrated_RegularityIndex = Integrated_ExtendedVibratoOrganizationIndex = "
+    "Integrated_CoreFMRegularityIndex (and their Uncapped keys); "
+    "Integrated_PhaseContinuityIndex = Integrated_PhaseSlipContinuityIndex = "
+    "Integrated_Component_PhaseContinuity = Integrated_Component_PhaseSlipContinuity; "
+    "Integrated_Component_NonlinearRegularity = Integrated_NonlinearRegularityIndex; "
+    "Integrated_Component_RollingConsistency = Integrated_RollingMeanConsistencyIndex = "
+    "100 - Integrated_RollingMeanInstabilityIndex."
+)
+
+
+def label_core_fm(index: float, vibrato_detected: bool = True) -> str:
+    """Label of a Core FM value (2.2.0; same thresholds as web_corefm.label_core_fm)."""
+    if not vibrato_detected:
+        return "no_vibrato_detected"
+    if not np.isfinite(_finite_or_nan(index)):
+        return "not_available"
+    for threshold, label in CORE_FM_LABEL_THRESHOLDS:
+        if index >= threshold:
+            return label
+    return "low_regularity"
+
+
+def compute_rolling_consistency_2_2(
+    times: np.ndarray,
+    dynamic_rate_hz: np.ndarray,
+    dynamic_extent_cents: np.ndarray,
+    window_s: float = 0.50,
+    step_s: float = 0.10,
+    delta_lag_s: float = 0.10,
+    min_valid_fraction: float = 0.50,
+    rate_delta_cap_ratio: float = 0.30,
+    extent_delta_cap_ratio: float = 0.40,
+    rate_cv_weight: float = 0.35,
+    extent_cv_weight: float = 0.35,
+    rate_delta_weight: float = 0.15,
+    extent_delta_weight: float = 0.15,
+    rate_cv_cap_percent: float = 20.0,
+    extent_cv_cap_percent: float = 35.0,
+) -> Dict[str, np.ndarray | float]:
+    """
+    Rolling rate/extent consistency, 2.2.0.
+
+    Differences from compute_rolling_rate_extent_instability:
+    - the tracks are expected to be NaN where they are not trustworthy
+      (segment edges, no vibrato); windows are placed over the span where
+      both tracks are finite;
+    - the change of the window mean is measured against a second window
+      ``delta_lag_s`` earlier, so it does not depend on ``step_s``; the caps
+      (0.30 and 0.40) are relative changes per 0.10 s and are scaled with
+      the lag;
+    - every reported window has all four terms; a window without them is NaN
+      (no reweighting);
+    - an excerpt whose valid span is shorter than one window gives NaN.
+    """
+    t = _as_float_array(times)
+    rate = _as_float_array(dynamic_rate_hz)
+    extent = _as_float_array(dynamic_extent_cents)
+    n = min(t.size, rate.size, extent.size)
+    empty = np.array([], dtype=float)
+    if n < 5:
+        return _empty_rolling_result(empty)
+    t, rate, extent = t[:n], rate[:n], extent[:n]
+    ok = np.isfinite(t) & np.isfinite(rate) & np.isfinite(extent)
+    if np.sum(ok) < 5:
+        return _empty_rolling_result(empty)
+    dt = float(np.nanmedian(np.diff(t[np.isfinite(t)])))
+    if not np.isfinite(dt) or dt <= 0:
+        return _empty_rolling_result(empty)
+
+    window_s = max(float(window_s), 0.05)
+    step_s = max(float(step_s), 0.01)
+    delta_lag_s = max(float(delta_lag_s), dt)
+    t0 = float(t[ok][0])
+    t1 = float(t[ok][-1])
+    if t1 - t0 < window_s - 0.5 * dt:
+        return _empty_rolling_result(empty)
+
+    centers = np.arange(t0 + 0.5 * window_s, t1 - 0.5 * window_s + 0.5 * dt, step_s)
+    if centers.size == 0:
+        centers = np.array([0.5 * (t0 + t1)], dtype=float)
+    n_nominal = int(round(window_s / dt)) + 1
+    n_min = max(3, int(np.ceil(float(min_valid_fraction) * n_nominal)))
+
+    def window_stats(center: float) -> Tuple[float, float, float, float]:
+        mask = ok & (t >= center - 0.5 * window_s - 1e-9) & (t <= center + 0.5 * window_s + 1e-9)
+        if np.sum(mask) < n_min:
+            return np.nan, np.nan, np.nan, np.nan
+        return _safe_mean(rate[mask]), _cv_percent(rate[mask]), _safe_mean(extent[mask]), _cv_percent(extent[mask])
+
+    stats = np.array([window_stats(float(c)) for c in centers], dtype=float)
+    lagged = np.array([window_stats(float(c) - delta_lag_s) for c in centers], dtype=float)
+    r_mean, r_cv, e_mean, e_cv = stats.T
+    rate_delta = np.abs(r_mean - lagged[:, 0])
+    extent_delta = np.abs(e_mean - lagged[:, 2])
+
+    lag_scale = delta_lag_s / 0.10
+    with np.errstate(invalid="ignore", divide="ignore"):
+        r_cv_term = np.clip(r_cv / max(rate_cv_cap_percent, 1e-12), 0, 1) * 100.0
+        e_cv_term = np.clip(e_cv / max(extent_cv_cap_percent, 1e-12), 0, 1) * 100.0
+        r_delta_term = np.clip(rate_delta / np.abs(r_mean) / max(rate_delta_cap_ratio * lag_scale, 1e-12), 0, 1) * 100.0
+        e_delta_term = np.clip(extent_delta / np.abs(e_mean) / max(extent_delta_cap_ratio * lag_scale, 1e-12), 0, 1) * 100.0
+
+    weights = np.array([rate_cv_weight, extent_cv_weight, rate_delta_weight, extent_delta_weight], dtype=float)
+    weights = weights / np.sum(weights)
+    terms = np.vstack([r_cv_term, e_cv_term, r_delta_term, e_delta_term]).T
+    instability = terms @ weights          # NaN when any term is missing
+    consistency = 100.0 - np.clip(instability, 0.0, 100.0)
+
+    return {
+        "centers_s": centers,
+        "rate_mean_hz": r_mean,
+        "rate_cv_percent": r_cv,
+        "extent_mean_cents": e_mean,
+        "extent_cv_percent": e_cv,
+        "rate_delta_abs_hz": rate_delta,
+        "extent_delta_abs_cents": extent_delta,
+        "instability_index": instability,
+        "consistency_index": consistency,
+        "mean_instability_index": _safe_mean(instability),
+        "peak_instability_index": float(np.nanmax(instability)) if np.any(np.isfinite(instability)) else np.nan,
+        "mean_consistency_index": _safe_mean(consistency),
+        "rate_drift_hz_per_s": _safe_polyfit_slope(centers, r_mean),
+        "extent_drift_cents_per_s": _safe_polyfit_slope(centers, e_mean),
+    }
+
+
+def compute_dynamic_stability_2_2(
+    dynamic_rate_hz: np.ndarray,
+    dynamic_extent_cents: np.ndarray,
+    fragmentation_index: float,
+    min_present_samples: int = 20,
+) -> Dict[str, float]:
+    """
+    Dynamic stability component, 2.2.0.
+
+    100 x [0.40 (1 - CVrate/20) + 0.35 (1 - CVextent/35) + 0.25 (1 - frag/100)],
+    each term clipped to 0-1.  The CVs are taken over every sample where
+    vibrato is present (rate and half-extent tracks finite), not over the
+    longest stable run: a stable run is selected for being stable, so its CV
+    falls again when the vibrato becomes irregular enough.  All three terms
+    are required; a missing one gives NaN.
+    """
+    rate = _as_float_array(dynamic_rate_hz)
+    extent = _as_float_array(dynamic_extent_cents)
+    n = min(rate.size, extent.size)
+    present = np.isfinite(rate[:n]) & np.isfinite(extent[:n])
+    out = {"cv_rate_percent": np.nan, "cv_extent_percent": np.nan, "component": np.nan,
+           "present_samples": int(np.sum(present))}
+    if np.sum(present) < int(min_present_samples):
+        return out
+    cvr = _cv_percent(rate[:n][present])
+    cve = _cv_percent(extent[:n][present])
+    out["cv_rate_percent"] = cvr
+    out["cv_extent_percent"] = cve
+    frag = _finite_or_nan(fragmentation_index)
+    if not (np.isfinite(cvr) and np.isfinite(cve) and np.isfinite(frag)):
+        return out
+    score = (
+        0.40 * (1.0 - np.clip(cvr / 20.0, 0.0, 1.0))
+        + 0.35 * (1.0 - np.clip(cve / 35.0, 0.0, 1.0))
+        + 0.25 * (1.0 - np.clip(frag / 100.0, 0.0, 1.0))
+    )
+    out["component"] = float(np.clip(score * 100.0, 0.0, 100.0))
+    return out
+
+
+def _core_fm_from_components(components: Dict[str, float]) -> Tuple[float, float, List[str]]:
+    """Core FM (all four components required) and the three-component variant
+    without nonlinear regularity.  Returns (core, three_component, missing)."""
+    missing = [key for key in CORE_FM_WEIGHTS if not np.isfinite(_finite_or_nan(components.get(key, np.nan)))]
+    core = np.nan
+    if not missing:
+        core = float(np.clip(sum(CORE_FM_WEIGHTS[k] * float(components[k]) for k in CORE_FM_WEIGHTS), 0.0, 100.0))
+    three_keys = ("dynamic_stability", "phase_slip_continuity", "rolling_consistency")
+    three = np.nan
+    if all(np.isfinite(_finite_or_nan(components.get(k, np.nan))) for k in three_keys):
+        total = sum(CORE_FM_WEIGHTS[k] for k in three_keys)
+        three = float(np.clip(sum(CORE_FM_WEIGHTS[k] * float(components[k]) for k in three_keys) / total, 0.0, 100.0))
+    return core, three, missing
+
+
+_COMPONENT_NAMES = {
+    "dynamic_stability": "dynamic stability",
+    "nonlinear_regularity": "nonlinear regularity",
+    "phase_slip_continuity": "phase-slip continuity",
+    "rolling_consistency": "rolling consistency",
+}
+
+
+def _feedback_lines_2_2(
+    core: float,
+    vibrato_detected: bool,
+    missing: List[str],
+    components: Dict[str, float],
+    asymmetry_percent: float,
+    balance_label: str,
+    am_measurable: bool,
+    amfm_plv: float,
+    reliability_label: str,
+) -> List[str]:
+    lines: List[str] = []
+    if not vibrato_detected:
+        return ["No vibrato was detected in this selection, so no regularity index is given."]
+    if np.isfinite(core):
+        if core >= 85:
+            lines.append("The vibrato is highly regular in this selection.")
+        elif core >= 70:
+            lines.append("The vibrato is regular, with some local variability.")
+        elif core >= 55:
+            lines.append("The vibrato is moderately regular; at least one component is clearly reduced.")
+        else:
+            lines.append("The vibrato shows low regularity in this selection.")
+        weakest = min(CORE_FM_WEIGHTS, key=lambda k: components[k])
+        if components[weakest] < 70:
+            lines.append(f"Lowest component: {_COMPONENT_NAMES[weakest]} ({components[weakest]:.0f}/100).")
+    else:
+        names = ", ".join(_COMPONENT_NAMES[k] for k in missing) or "see notes"
+        lines.append(f"Core FM is not available because a required component is missing: {names}.")
+    if np.isfinite(asymmetry_percent):
+        if abs(asymmetry_percent) > 20:
+            lines.append(
+                f"Upper and lower excursions differ ({balance_label.replace('_', ' ')}); "
+                "this is a shape descriptor, not part of the index."
+            )
+        else:
+            lines.append("Upper and lower excursions are balanced.")
+    if am_measurable and np.isfinite(amfm_plv):
+        lines.append(f"AM and FM phase locking: PLV {amfm_plv:.2f} (descriptor, not part of the index).")
+    if reliability_label in {"low", "very_low"}:
+        lines.append("Interpret with caution: the selection is short or has few valid samples.")
+    return lines
+
+
+def _analyze_integrated_2_2(
+    dynamics_result: Any,
+    regularity_result: Optional[Any] = None,
+    options: Optional[Dict[str, float | str | bool]] = None,
+) -> IntegratedRegularityResult:
+    """Integrated layer for a 2.2 dynamics result (one continuous selection)."""
+    opts = dict(INTEGRATED_REGULARITY_DEFAULTS)
+    opts.update(INTEGRATED_2_2_DEFAULTS)
+    if options:
+        opts.update(options)
+
+    t = _get_array(dynamics_result, "times_uniform")
+    n = t.size
+    rate = _get_array(dynamics_result, "dynamic_rate_hz", default_len=n)
+    extent = _get_array(dynamics_result, "dynamic_extent_cents", default_len=n)
+    vibrato_component = _get_array(dynamics_result, "vibrato_component_cents", default_len=n)
+    stability_score = _get_array(dynamics_result, "stability_score", default_len=n)
+    stable_mask = _as_bool_array(getattr(dynamics_result, "stable_mask", np.zeros(n, dtype=bool)), n=n)
+    amplitude_component = getattr(dynamics_result, "amplitude_component_db", None)
+    amplitude_component_arr = (
+        _get_fixed_length(_as_float_array(amplitude_component), n) if amplitude_component is not None else None
+    )
+    phase = getattr(dynamics_result, "vibrato_phase_rad", None)
+    phase_arr = _get_fixed_length(_as_float_array(phase), n) if phase is not None else None
+
+    duration_s = float(t[-1] - t[0]) if n >= 2 and np.isfinite(t[-1] - t[0]) else np.nan
+    vibrato_detected = bool(getattr(dynamics_result, "vibrato_detected", True))
+    excerpt_kind = _get_str(dynamics_result, "excerpt_kind", "uncertain")
+    present = np.isfinite(rate) & np.isfinite(extent)
+    if not np.any(present):
+        vibrato_detected = False
+
+    notes: List[str] = [
+        "Definitions: VibratoScope 2.2.0. Core FM = 0.25 dynamic stability + 0.20 nonlinear regularity + "
+        "0.10 phase-slip continuity + 0.45 rolling consistency. The weights are a convention of the index, "
+        "not derived from data. All four components are required; none is reweighted.",
+    ]
+
+    # --- pass-through descriptors (no fallback path in 2.2) ------------------
+    stability_index = _get_float(dynamics_result, "stability_index")
+    fragmentation_index = _get_float(dynamics_result, "fragmentation_index")
+    # Phase-slip continuity is a function of the slip fraction alone:
+    # 100 x (1 - fraction / 0.20).  The continuity index of the dynamics layer
+    # also subtracts a term for the typical size of the short-window rate
+    # deviation, which is not zero for a periodic non-sinusoidal waveform.
+    phase_slip_fraction = _get_float(dynamics_result, "phase_slip_fraction")
+    dynamics_phase_index = _get_float(dynamics_result, "phase_continuity_index")
+    phase_continuity_index = np.nan
+    if np.isfinite(phase_slip_fraction) and np.isfinite(dynamics_phase_index):
+        phase_continuity_index = _score_inverse(phase_slip_fraction, float(opts["phase_slip_fraction_cap"]))
+    phase_slip_count_float = _get_float(dynamics_result, "phase_slip_count", 0.0)
+    phase_slip_count = int(phase_slip_count_float) if np.isfinite(phase_slip_count_float) else 0
+    asymmetry_percent = _get_float(dynamics_result, "excursion_asymmetry_percent")
+    balance_label = _get_str(dynamics_result, "excursion_balance_label", "not_available")
+
+    # --- AM/FM: a descriptor, reported only when AM is measurable ------------
+    amfm_plv = _get_float(dynamics_result, "amfm_phase_locking_value")
+    amfm_lag_rad = _get_float(dynamics_result, "amfm_phase_lag_rad")
+    amfm_lag_deg = _get_float(dynamics_result, "amfm_phase_lag_degrees")
+    amfm_label = _get_str(dynamics_result, "amfm_phase_stability_label", "not_available")
+    am_sd_db = np.nan
+    am_measurable = False
+    if amplitude_component_arr is not None and vibrato_detected:
+        am_ok = present & np.isfinite(amplitude_component_arr)
+        if np.sum(am_ok) >= 10:
+            am_sd_db = float(np.nanstd(amplitude_component_arr[am_ok]))
+            am_measurable = bool(am_sd_db >= float(opts["am_min_sd_db"]))
+    if not am_measurable:
+        if amplitude_component_arr is not None and vibrato_detected and np.isfinite(am_sd_db):
+            notes.append(
+                f"AM/FM phase locking not reported: the AM component has SD {am_sd_db:.3f} dB, below "
+                f"{float(opts['am_min_sd_db']):.2f} dB (no measurable amplitude modulation)."
+            )
+            amfm_label = "no_measurable_am"
+        else:
+            amfm_label = "not_available"
+        amfm_plv, amfm_lag_rad, amfm_lag_deg = np.nan, np.nan, np.nan
+
+    # --- components ----------------------------------------------------------
+    empty = np.array([], dtype=float)
+    rolling = _empty_rolling_result(empty)
+    excursion_ts = {"centers_s": empty, "upper_mean_cents": empty, "lower_mean_cents": empty,
+                    "asymmetry_percent": empty}
+    dyn_stab = {"cv_rate_percent": np.nan, "cv_extent_percent": np.nan, "component": np.nan, "present_samples": 0}
+    nonlinear_index = _get_float(regularity_result, "regularity_index") if regularity_result is not None else np.nan
+    components = {key: np.nan for key in CORE_FM_WEIGHTS}
+
+    if vibrato_detected:
+        rolling = compute_rolling_consistency_2_2(
+            times=t, dynamic_rate_hz=rate, dynamic_extent_cents=extent,
+            window_s=float(opts["rolling_window_s"]), step_s=float(opts["rolling_step_s"]),
+            delta_lag_s=float(opts["rolling_delta_lag_s"]),
+            min_valid_fraction=float(opts["rolling_min_valid_fraction"]),
+            rate_delta_cap_ratio=float(opts["rolling_rate_delta_cap_ratio"]),
+            extent_delta_cap_ratio=float(opts["rolling_extent_delta_cap_ratio"]),
+            rate_cv_weight=float(opts["rolling_rate_cv_weight"]),
+            extent_cv_weight=float(opts["rolling_extent_cv_weight"]),
+            rate_delta_weight=float(opts["rolling_rate_delta_weight"]),
+            extent_delta_weight=float(opts["rolling_extent_delta_weight"]),
+            rate_cv_cap_percent=float(opts["rate_cv_cap_percent"]),
+            extent_cv_cap_percent=float(opts["extent_cv_cap_percent"]),
+        )
+        excursion_ts = compute_rolling_upper_lower_excursion(
+            times=t, vibrato_component_cents=np.where(present, vibrato_component, np.nan),
+            window_s=float(opts["excursion_window_s"]), step_s=float(opts["excursion_step_s"]),
+            min_valid_fraction=float(opts["excursion_min_valid_fraction"]),
+            require_both_extrema=True,
+        )
+        dyn_stab = compute_dynamic_stability_2_2(
+            rate, extent, fragmentation_index, min_present_samples=int(float(opts["min_present_samples"])),
+        )
+        components = {
+            "dynamic_stability": dyn_stab["component"],
+            "nonlinear_regularity": nonlinear_index,
+            "phase_slip_continuity": (
+                float(np.clip(phase_continuity_index, 0.0, 100.0)) if np.isfinite(phase_continuity_index) else np.nan
+            ),
+            "rolling_consistency": _finite_or_nan(rolling.get("mean_consistency_index", np.nan)),
+        }
+
+    core, three, missing = _core_fm_from_components(components)
+    core_note = ""
+    if not vibrato_detected:
+        core_note = "No vibrato detected in the selection; no index is given."
+        missing = []
+    elif missing:
+        reasons = []
+        for key in missing:
+            if key == "nonlinear_regularity":
+                reasons.append("nonlinear regularity (no regularity result, or too few cycles)")
+            elif key == "rolling_consistency":
+                reasons.append(f"rolling consistency (less than {float(opts['rolling_window_s']):.2f} s of vibrato)")
+            else:
+                reasons.append(_COMPONENT_NAMES[key])
+        core_note = "Core FM not available; missing: " + "; ".join(reasons) + "."
+    if core_note:
+        notes.append(core_note)
+    if np.isfinite(three):
+        notes.append(
+            "Integrated_CoreFMThreeComponentIndex is the same sum without nonlinear regularity "
+            "(weights 0.3125, 0.125, 0.5625). It is a different index and is not comparable with Core FM."
+        )
+    notes.append(
+        "Dynamic stability uses the CV of rate and half-extent over all samples with vibrato "
+        "(Integrated_DynamicStabilityCVRate_% / CVExtent_%); onset and release ramps inside the selection count. "
+        "Integrated_StabilityIndex is the stable-region index of the dynamics layer and is a different number."
+    )
+    notes.append(
+        "Phase-slip continuity = 100 x (1 - slip fraction / 0.20), from the slips of the dynamics layer; "
+        "Dynamics_PhaseSlipContinuityIndex also depends on the typical rate deviation and can differ."
+    )
+    notes.append(
+        "Excursion balance and AM/FM phase locking are descriptors; from 2.2.0 they are not part of any index."
+    )
+    notes.append(DUPLICATE_KEYS_NOTE)
+
+    label = label_core_fm(core, vibrato_detected)
+    reliability_label, reliability_notes = _estimate_reliability(
+        duration_s=duration_s,
+        n_valid=int(np.sum(present)),
+        has_stable=bool(np.any(stable_mask)),
+        has_nonlinear=bool(np.isfinite(nonlinear_index)),
+        options=opts,
+    )
+    notes.extend(note for note in reliability_notes if "redistributed" not in note)
+
+    excursion_component = _score_inverse(asymmetry_percent, float(opts["asymmetry_cap_percent"]))
+    feedback = _feedback_lines_2_2(
+        core, vibrato_detected, missing, components, asymmetry_percent, balance_label,
+        am_measurable, amfm_plv, reliability_label,
+    )
+
+    def reg(name: str) -> float:
+        return _get_float(regularity_result, name) if regularity_result is not None else np.nan
+
+    return IntegratedRegularityResult(
+        duration_s=duration_s,
+        excerpt_kind=excerpt_kind,
+        reliability_label=reliability_label,
+        integrated_label=label,
+        integrated_regularity_index=core,
+        integrated_uncapped_index=core,
+        integrated_score_adjustment_note="",
+        core_fm_regularity_index=core,
+        core_fm_uncapped_index=core,
+        core_fm_label=label,
+        core_fm_score_adjustment_note="",
+        extended_vibrato_organization_index=core,
+        extended_vibrato_organization_uncapped_index=core,
+        extended_vibrato_organization_label=label,
+        extended_vibrato_organization_score_adjustment_note="",
+        dynamic_stability_component=components["dynamic_stability"],
+        nonlinear_regularity_component=components["nonlinear_regularity"],
+        phase_continuity_component=components["phase_slip_continuity"],
+        excursion_balance_component=excursion_component if vibrato_detected else np.nan,
+        amfm_phase_locking_component=_score_direct_01(amfm_plv),
+        rolling_consistency_component=components["rolling_consistency"],
+        stability_index=stability_index,
+        fragmentation_index=fragmentation_index,
+        stable_mean_rate_hz=_get_float(dynamics_result, "stable_mean_rate_hz"),
+        stable_mean_extent_cents=_get_float(dynamics_result, "stable_mean_extent_cents"),
+        stable_cv_rate_percent=_get_float(dynamics_result, "stable_cv_rate_percent"),
+        stable_cv_extent_percent=_get_float(dynamics_result, "stable_cv_extent_percent"),
+        stable_cv_rfc_percent=_get_float(dynamics_result, "stable_cv_rfc_percent"),
+        stable_rfc_symmetry_percent=_get_float(dynamics_result, "stable_rfc_symmetry_percent"),
+        initial_polarity=_get_str(dynamics_result, "initial_polarity", "not_available"),
+        initial_phase_rad=_get_float(dynamics_result, "initial_phase_rad"),
+        initial_phase_degrees=_get_float(dynamics_result, "initial_phase_degrees"),
+        phase_continuity_index=phase_continuity_index,
+        phase_slip_count=phase_slip_count,
+        phase_slip_rate_per_s=_get_float(dynamics_result, "phase_slip_rate_per_s"),
+        phase_slip_fraction=phase_slip_fraction,
+        upper_excursion_mean_cents=_get_float(dynamics_result, "upper_excursion_mean_cents"),
+        lower_excursion_mean_cents=_get_float(dynamics_result, "lower_excursion_mean_cents"),
+        excursion_asymmetry_percent=asymmetry_percent,
+        excursion_balance_label=balance_label,
+        amplitude_coupling_r=_get_float(dynamics_result, "amplitude_coupling_r") if am_measurable else np.nan,
+        amplitude_coupling_lag_s=_get_float(dynamics_result, "amplitude_coupling_lag_s") if am_measurable else np.nan,
+        amplitude_coupling_label=(
+            _get_str(dynamics_result, "amplitude_coupling_label", "not_available") if am_measurable else amfm_label
+        ),
+        amfm_phase_lag_rad=amfm_lag_rad,
+        amfm_phase_lag_degrees=amfm_lag_deg,
+        amfm_phase_locking_value=amfm_plv,
+        amfm_phase_stability_label=amfm_label,
+        nonlinear_regular_index=nonlinear_index,
+        sample_entropy=reg("sample_entropy"),
+        determinism=reg("determinism"),
+        line_length=reg("line_length"),
+        nonlinear_cv_rate_percent=reg("cv_rate_percent"),
+        nonlinear_cv_extent_percent=reg("cv_extent_percent"),
+        nonlinear_jitter_local_percent=reg("jitter_local_percent"),
+        nonlinear_shimmer_local_percent=reg("shimmer_local_percent"),
+        rolling_mean_instability_index=_finite_or_nan(rolling.get("mean_instability_index", np.nan)),
+        rolling_peak_instability_index=_finite_or_nan(rolling.get("peak_instability_index", np.nan)),
+        rolling_mean_consistency_index=_finite_or_nan(rolling.get("mean_consistency_index", np.nan)),
+        rolling_rate_drift_hz_per_s=_finite_or_nan(rolling.get("rate_drift_hz_per_s", np.nan)),
+        rolling_extent_drift_cents_per_s=_finite_or_nan(rolling.get("extent_drift_cents_per_s", np.nan)),
+        rolling_window_s=float(opts["rolling_window_s"]),
+        rolling_step_s=float(opts["rolling_step_s"]),
+        times_uniform=t,
+        dynamic_rate_hz=rate,
+        dynamic_extent_cents=extent,
+        stability_score=np.where(present, stability_score, np.nan),
+        stable_mask=stable_mask,
+        vibrato_component_cents=vibrato_component,
+        vibrato_phase_rad=phase_arr if isinstance(phase_arr, np.ndarray) else None,
+        amplitude_component_db=amplitude_component_arr,
+        excursion_centers_s=np.asarray(excursion_ts["centers_s"], dtype=float),
+        upper_excursion_series_cents=np.asarray(excursion_ts["upper_mean_cents"], dtype=float),
+        lower_excursion_series_cents=np.asarray(excursion_ts["lower_mean_cents"], dtype=float),
+        excursion_asymmetry_series_percent=np.asarray(excursion_ts["asymmetry_percent"], dtype=float),
+        rolling_centers_s=np.asarray(rolling["centers_s"], dtype=float),
+        rolling_rate_mean_hz=np.asarray(rolling["rate_mean_hz"], dtype=float),
+        rolling_rate_cv_percent=np.asarray(rolling["rate_cv_percent"], dtype=float),
+        rolling_extent_mean_cents=np.asarray(rolling["extent_mean_cents"], dtype=float),
+        rolling_extent_cv_percent=np.asarray(rolling["extent_cv_percent"], dtype=float),
+        rolling_rate_delta_abs_hz=np.asarray(rolling["rate_delta_abs_hz"], dtype=float),
+        rolling_extent_delta_abs_cents=np.asarray(rolling["extent_delta_abs_cents"], dtype=float),
+        rolling_instability_index=np.asarray(rolling["instability_index"], dtype=float),
+        rolling_consistency_index=np.asarray(rolling["consistency_index"], dtype=float),
+        notes=notes,
+        feedback_lines=feedback,
+        definitions_version="2.2.0",
+        vibrato_detected=vibrato_detected,
+        core_fm_three_component_index=three,
+        core_fm_note=core_note,
+        dynamic_stability_cv_rate_percent=dyn_stab["cv_rate_percent"],
+        dynamic_stability_cv_extent_percent=dyn_stab["cv_extent_percent"],
+        am_component_sd_db=am_sd_db,
+        am_measurable=am_measurable,
+        regions_total=1,
+        regions_scored=int(np.isfinite(core)),
+        scored_duration_s=duration_s if np.isfinite(core) else 0.0,
+        region_core_fm=[float(core)],
+        region_durations_s=[float(duration_s)],
+    )
+
+
+def analyze_integrated_vibrato_regularity_regions(
+    dynamics_results: Sequence[Any],
+    regularity_results: Optional[Sequence[Any]] = None,
+    options: Optional[Dict[str, float | str | bool]] = None,
+) -> IntegratedRegularityResult:
+    """
+    Core FM of several selected regions (2.2.0).
+
+    Each region is analysed on its own (one dynamics result and one
+    regularity result per region) and the indices are combined with the
+    region durations as weights.  Joining regions end to end before the
+    analysis creates a phase and level step at every join, which the
+    dynamics layer reads as irregularity.
+
+    Regions without a Core FM value (no vibrato, too short, missing
+    component) do not enter the mean and are listed in the notes.  The time
+    series of the result are those of all regions, one after the other.
+    """
+    dynamics_results = list(dynamics_results)
+    if regularity_results is None:
+        regularity_results = [None] * len(dynamics_results)
+    regularity_results = list(regularity_results)
+    if len(regularity_results) != len(dynamics_results):
+        raise ValueError("One regularity result (or None) is needed per dynamics result.")
+    if not dynamics_results:
+        raise ValueError("At least one region is needed.")
+    parts = [
+        analyze_integrated_vibrato_regularity(d, r, options)
+        for d, r in zip(dynamics_results, regularity_results)
+    ]
+    if len(parts) == 1:
+        return parts[0]
+
+    def wmean(name: str, subset: List[IntegratedRegularityResult]) -> float:
+        vals = np.array([_finite_or_nan(getattr(p, name)) for p in subset], dtype=float)
+        w = np.array([_finite_or_nan(p.duration_s) for p in subset], dtype=float)
+        ok = np.isfinite(vals) & np.isfinite(w) & (w > 0)
+        return float(np.sum(vals[ok] * w[ok]) / np.sum(w[ok])) if np.any(ok) else np.nan
+
+    def duration_of(p: IntegratedRegularityResult) -> float:
+        return float(p.duration_s) if np.isfinite(p.duration_s) else -1.0
+
+    scored = [p for p in parts if np.isfinite(p.core_fm_regularity_index)]
+    with_vibrato = [p for p in parts if p.vibrato_detected]
+    vibrato_detected = bool(with_vibrato)
+    base = max(scored or with_vibrato or parts, key=duration_of)
+
+    component_fields = {
+        "dynamic_stability": "dynamic_stability_component",
+        "nonlinear_regularity": "nonlinear_regularity_component",
+        "phase_slip_continuity": "phase_continuity_component",
+        "rolling_consistency": "rolling_consistency_component",
+    }
+    if scored:
+        components = {key: wmean(attr, scored) for key, attr in component_fields.items()}
+    else:
+        components = {key: np.nan for key in component_fields}
+    core, _, _ = _core_fm_from_components(components)
+    three_parts = [p for p in parts if np.isfinite(p.core_fm_three_component_index)]
+    three = wmean("core_fm_three_component_index", three_parts) if three_parts else np.nan
+
+    total_duration = float(np.nansum([p.duration_s for p in parts]))
+    scored_duration = float(np.nansum([p.duration_s for p in scored])) if scored else 0.0
+    slip_count = int(sum(p.phase_slip_count for p in with_vibrato))
+    vib_duration = float(np.nansum([p.duration_s for p in with_vibrato])) if with_vibrato else np.nan
+
+    notes = [
+        f"{len(parts)} regions analysed separately; {len(scored)} have a Core FM value and are combined "
+        f"with duration weights ({scored_duration:.2f} of {total_duration:.2f} s)."
+    ]
+    for i, p in enumerate(parts, start=1):
+        if not np.isfinite(p.core_fm_regularity_index):
+            notes.append(f"Region {i} not included: {p.core_fm_note or 'no Core FM value'}")
+    core_note = ""
+    if not vibrato_detected:
+        core_note = "No vibrato detected in any region; no index is given."
+    elif not scored:
+        core_note = "Core FM not available in any region."
+    if core_note:
+        notes.append(core_note)
+    for note in base.notes:
+        if note not in notes and not note.startswith("Core FM not available") and not note.startswith("No vibrato"):
+            notes.append(note)
+
+    label = label_core_fm(core, vibrato_detected)
+    am_parts = [p for p in with_vibrato if p.am_measurable]
+
+    def cat(name: str, dtype=float) -> np.ndarray:
+        arrays = [np.asarray(getattr(p, name), dtype=dtype) for p in parts]
+        return np.concatenate(arrays) if arrays else np.array([], dtype=dtype)
+
+    def cat_optional(name: str) -> Optional[np.ndarray]:
+        if any(getattr(p, name) is None for p in parts):
+            return None
+        return cat(name)
+
+    feedback = _feedback_lines_2_2(
+        core, vibrato_detected,
+        [k for k in CORE_FM_WEIGHTS if not np.isfinite(components[k])],
+        components, wmean("excursion_asymmetry_percent", with_vibrato),
+        base.excursion_balance_label, bool(am_parts),
+        wmean("amfm_phase_locking_value", am_parts) if am_parts else np.nan,
+        base.reliability_label,
+    )
+
+    return replace(
+        base,
+        duration_s=total_duration,
+        integrated_label=label,
+        integrated_regularity_index=core,
+        integrated_uncapped_index=core,
+        core_fm_regularity_index=core,
+        core_fm_uncapped_index=core,
+        core_fm_label=label,
+        extended_vibrato_organization_index=core,
+        extended_vibrato_organization_uncapped_index=core,
+        extended_vibrato_organization_label=label,
+        dynamic_stability_component=components["dynamic_stability"],
+        nonlinear_regularity_component=components["nonlinear_regularity"],
+        phase_continuity_component=components["phase_slip_continuity"],
+        rolling_consistency_component=components["rolling_consistency"],
+        excursion_balance_component=wmean("excursion_balance_component", with_vibrato),
+        amfm_phase_locking_component=wmean("amfm_phase_locking_component", am_parts) if am_parts else np.nan,
+        stability_index=wmean("stability_index", with_vibrato),
+        fragmentation_index=wmean("fragmentation_index", with_vibrato),
+        stable_mean_rate_hz=wmean("stable_mean_rate_hz", with_vibrato),
+        stable_mean_extent_cents=wmean("stable_mean_extent_cents", with_vibrato),
+        stable_cv_rate_percent=wmean("stable_cv_rate_percent", with_vibrato),
+        stable_cv_extent_percent=wmean("stable_cv_extent_percent", with_vibrato),
+        stable_cv_rfc_percent=wmean("stable_cv_rfc_percent", with_vibrato),
+        stable_rfc_symmetry_percent=wmean("stable_rfc_symmetry_percent", with_vibrato),
+        phase_continuity_index=(
+            components["phase_slip_continuity"] if scored else wmean("phase_continuity_index", with_vibrato)
+        ),
+        phase_slip_count=slip_count,
+        phase_slip_rate_per_s=(
+            float(slip_count / vib_duration) if np.isfinite(vib_duration) and vib_duration > 0 else np.nan
+        ),
+        phase_slip_fraction=wmean("phase_slip_fraction", with_vibrato),
+        upper_excursion_mean_cents=wmean("upper_excursion_mean_cents", with_vibrato),
+        lower_excursion_mean_cents=wmean("lower_excursion_mean_cents", with_vibrato),
+        excursion_asymmetry_percent=wmean("excursion_asymmetry_percent", with_vibrato),
+        amfm_phase_locking_value=wmean("amfm_phase_locking_value", am_parts) if am_parts else np.nan,
+        nonlinear_regular_index=(
+            components["nonlinear_regularity"] if scored else wmean("nonlinear_regular_index", parts)
+        ),
+        sample_entropy=wmean("sample_entropy", parts),
+        determinism=wmean("determinism", parts),
+        line_length=wmean("line_length", parts),
+        nonlinear_cv_rate_percent=wmean("nonlinear_cv_rate_percent", parts),
+        nonlinear_cv_extent_percent=wmean("nonlinear_cv_extent_percent", parts),
+        nonlinear_jitter_local_percent=wmean("nonlinear_jitter_local_percent", parts),
+        nonlinear_shimmer_local_percent=wmean("nonlinear_shimmer_local_percent", parts),
+        rolling_mean_instability_index=(100.0 - components["rolling_consistency"]) if scored else np.nan,
+        rolling_peak_instability_index=(
+            float(np.nanmax([p.rolling_peak_instability_index for p in scored])) if scored else np.nan
+        ),
+        rolling_mean_consistency_index=components["rolling_consistency"],
+        rolling_rate_drift_hz_per_s=wmean("rolling_rate_drift_hz_per_s", scored) if scored else np.nan,
+        rolling_extent_drift_cents_per_s=wmean("rolling_extent_drift_cents_per_s", scored) if scored else np.nan,
+        times_uniform=cat("times_uniform"),
+        dynamic_rate_hz=cat("dynamic_rate_hz"),
+        dynamic_extent_cents=cat("dynamic_extent_cents"),
+        stability_score=cat("stability_score"),
+        stable_mask=cat("stable_mask", dtype=bool),
+        vibrato_component_cents=cat("vibrato_component_cents"),
+        vibrato_phase_rad=cat_optional("vibrato_phase_rad"),
+        amplitude_component_db=cat_optional("amplitude_component_db"),
+        excursion_centers_s=cat("excursion_centers_s"),
+        upper_excursion_series_cents=cat("upper_excursion_series_cents"),
+        lower_excursion_series_cents=cat("lower_excursion_series_cents"),
+        excursion_asymmetry_series_percent=cat("excursion_asymmetry_series_percent"),
+        rolling_centers_s=cat("rolling_centers_s"),
+        rolling_rate_mean_hz=cat("rolling_rate_mean_hz"),
+        rolling_rate_cv_percent=cat("rolling_rate_cv_percent"),
+        rolling_extent_mean_cents=cat("rolling_extent_mean_cents"),
+        rolling_extent_cv_percent=cat("rolling_extent_cv_percent"),
+        rolling_rate_delta_abs_hz=cat("rolling_rate_delta_abs_hz"),
+        rolling_extent_delta_abs_cents=cat("rolling_extent_delta_abs_cents"),
+        rolling_instability_index=cat("rolling_instability_index"),
+        rolling_consistency_index=cat("rolling_consistency_index"),
+        notes=notes,
+        feedback_lines=feedback,
+        vibrato_detected=vibrato_detected,
+        core_fm_three_component_index=three,
+        core_fm_note=core_note,
+        dynamic_stability_cv_rate_percent=wmean("dynamic_stability_cv_rate_percent", scored or with_vibrato),
+        dynamic_stability_cv_extent_percent=wmean("dynamic_stability_cv_extent_percent", scored or with_vibrato),
+        am_component_sd_db=wmean("am_component_sd_db", with_vibrato),
+        am_measurable=bool(am_parts),
+        regions_total=len(parts),
+        regions_scored=len(scored),
+        scored_duration_s=scored_duration,
+        region_core_fm=[float(p.core_fm_regularity_index) for p in parts],
+        region_durations_s=[float(p.duration_s) for p in parts],
+    )
+
+
+def analyze_integrated_vibrato_regularity(
+    dynamics_result: Any,
+    regularity_result: Optional[Any] = None,
+    options: Optional[Dict[str, float | str | bool]] = None,
+) -> IntegratedRegularityResult:
+    """
+    Integrated regularity layer (Core FM).
+
+    - A dynamics result with ``definitions_version`` "2.2..." is scored with
+      the 2.2.0 definitions (_analyze_integrated_2_2).
+    - Any other dynamics result (2.0.3 compatibility options, or an object
+      without that field) is scored with the unchanged 2.0.3 / 2.1 code
+      (_analyze_integrated_legacy), so the published values are reproduced.
+    - A list of dynamics results is taken as one result per selected region
+      (analyze_integrated_vibrato_regularity_regions).
+
+    ``options["integrated_definition"]`` = "2.2" or "legacy" forces one path.
+    """
+    if isinstance(dynamics_result, (list, tuple)):
+        return analyze_integrated_vibrato_regularity_regions(dynamics_result, regularity_result, options)
+    definition = str((options or {}).get("integrated_definition", "auto")).strip().lower()
+    if definition == "auto":
+        version = str(getattr(dynamics_result, "definitions_version", "2.1"))
+        definition = "2.2" if version.startswith("2.2") else "legacy"
+    if definition in ("2.2", "2.2.0"):
+        return _analyze_integrated_2_2(dynamics_result, regularity_result, options)
+    legacy_options = {k: v for k, v in (options or {}).items() if k not in INTEGRATED_2_2_DEFAULTS}
+    return _analyze_integrated_legacy(dynamics_result, regularity_result, legacy_options or None)
+
+
+# -----------------------------------------------------------------------------
 # Export helpers
 # -----------------------------------------------------------------------------
 
@@ -1688,6 +2528,18 @@ def integrated_regularity_result_to_dict(result: IntegratedRegularityResult) -> 
         "Integrated_RollingExtentDrift_cents_per_s": result.rolling_extent_drift_cents_per_s,
         "Integrated_RollingWindow_s": result.rolling_window_s,
         "Integrated_RollingStep_s": result.rolling_step_s,
+        # 2.2.0
+        "Integrated_DefinitionsVersion": result.definitions_version,
+        "Integrated_VibratoDetected": bool(result.vibrato_detected),
+        "Integrated_CoreFMThreeComponentIndex": result.core_fm_three_component_index,
+        "Integrated_CoreFMNote": result.core_fm_note,
+        "Integrated_DynamicStabilityCVRate_%": result.dynamic_stability_cv_rate_percent,
+        "Integrated_DynamicStabilityCVExtent_%": result.dynamic_stability_cv_extent_percent,
+        "Integrated_AMComponentSD_dB": result.am_component_sd_db,
+        "Integrated_AMMeasurable": bool(result.am_measurable),
+        "Integrated_RegionsTotal": int(result.regions_total),
+        "Integrated_RegionsScored": int(result.regions_scored),
+        "Integrated_ScoredDuration_s": result.scored_duration_s,
         "Integrated_Feedback": " | ".join(result.feedback_lines),
         "Integrated_Notes": " | ".join(result.notes),
     }
@@ -1820,7 +2672,8 @@ def _style_card_axis(ax, title, xlabel="", ylabel=""):
         spine.set_linewidth(0.9)
 
 
-def _draw_compact_gauge(ax, score, title="Extended organization"):
+def _draw_compact_gauge(ax, score, title="Extended organization",
+                        low_text="less organized", high_text="more organized"):
     ax.axis("off")
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
@@ -1884,7 +2737,7 @@ def _draw_compact_gauge(ax, score, title="Extended organization"):
     ax.text(
         0.00,
         0.37,
-        "less organized",
+        low_text,
         ha="left",
         va="top",
         fontsize=7.0,
@@ -1895,7 +2748,7 @@ def _draw_compact_gauge(ax, score, title="Extended organization"):
     ax.text(
         1.00,
         0.37,
-        "more organized",
+        high_text,
         ha="right",
         va="top",
         fontsize=7.0,
@@ -1953,6 +2806,11 @@ def _draw_small_note(ax, text, x=0.03, y=0.96, fontsize=7.6):
     )
 
 
+def _wrap_cell(text: str, width: int = 27) -> str:
+    import textwrap
+    return "\n".join(textwrap.wrap(str(text), width=width, break_long_words=False)) or ""
+
+
 def plot_integrated_regularity_panel(
     result: IntegratedRegularityResult,
     filename: str = "",
@@ -1960,571 +2818,334 @@ def plot_integrated_regularity_panel(
     show_figure: bool = False,
 ) -> str:
     """
-    Create a redesigned report-ready multi-panel integrated regularity figure.
+    Report figure of the integrated layer.
 
-    This plot is the synthesis page. It should not repeat the full Dynamics
-    or Nonlinear Regularity pages. It focuses on:
-    - upper/lower excursion balance;
-    - rolling rate/extent consistency;
-    - phase-slip behavior;
-    - integrated component scores;
-    - AM/FM phase locking;
-    - compact integrated interpretation.
+    For a 2.2 result the page is about Core FM: its four components, the
+    rolling consistency, the phase-slip summary, and two descriptors that are
+    not part of the index (upper/lower excursion balance, AM/FM phase
+    locking).  For a 2.0.3 / 2.1 result the six components and the Extended
+    index of that definition are shown.
+
+    2.2.0: one title line and one file-name line above the panels; axes are
+    scaled to the data (no background image); FM in cents and AM in dB on
+    their own axes, without the unreliable segment edges; asymmetry axis
+    symmetric about zero with a fixed minimum range; text wrapped inside the
+    page; fixed image size (5550 x 3420 px).
     """
-    base_name = os.path.basename(filename) if filename else "Extended Vibrato Organization"
+    import textwrap
+
+    is22 = str(getattr(result, "definitions_version", "2.1")).startswith("2.2")
+    base_name = os.path.basename(filename) if filename else ""
+    if len(base_name) > 90:
+        base_name = base_name[:43] + " ... " + base_name[-42:]
 
     fig = plt.figure(figsize=(18.5, 11.4), facecolor="#07111f")
-    gs = GridSpec(
-        2,
-        3,
-        figure=fig,
-        height_ratios=[1.0, 1.05],
-        hspace=0.36,
-        wspace=0.22,
-    )
+    gs = GridSpec(2, 3, figure=fig, height_ratios=[1.0, 1.05], hspace=0.36, wspace=0.26)
+    fig.subplots_adjust(left=0.045, right=0.975, top=0.865, bottom=0.075)
 
-    fig.subplots_adjust(left=0.045, right=0.985, top=0.90, bottom=0.065)
-
-    fig.suptitle(
-        f"VibratoScope - Extended Vibrato Organization\n{base_name}",
-        fontsize=18,
-        fontweight="bold",
-        color="#edf4ff",
-        y=0.965,
-    )
-
-    fig.text(
-        0.035,
-        0.970,
-        "∿  VibratoScope",
-        ha="left",
-        va="top",
-        fontsize=12.5,
-        fontweight="bold",
-        color="#dbeafe",
-    )
+    page_title = "Core FM regularity" if is22 else "Extended vibrato organization (2.0.3 definition)"
+    fig.text(0.5, 0.968, page_title, ha="center", va="top", fontsize=18, fontweight="bold", color="#edf4ff")
+    if base_name:
+        fig.text(0.5, 0.931, base_name, ha="center", va="top", fontsize=11.5, color="#b7c9e6")
+    fig.text(0.045, 0.968, "∿  VibratoScope", ha="left", va="top", fontsize=12.5,
+             fontweight="bold", color="#dbeafe")
 
     palette = {
-        "rate": "#f77f00",
-        "extent": "#00b4d8",
-        "stability": "#7c3aed",
-        "rolling": "#2a9d8f",
-        "phase": "#4361ee",
-        "amplitude": "#ef476f",
-        "warning": "#e76f51",
-        "dark": "#1d3557",
-        "muted": "#64748b",
-        "grid": "#dbe3ec",
+        "rate": "#f77f00", "extent": "#00b4d8", "stability": "#a78bfa", "rolling": "#2a9d8f",
+        "phase": "#6d8bff", "amplitude": "#ef476f", "warning": "#f4a261", "muted": "#94a3b8",
     }
 
+    t = np.asarray(result.times_uniform, dtype=float)
+    n = t.size
+    extent_track = _get_fixed_length(np.asarray(result.dynamic_extent_cents, dtype=float), n)
+    trusted = np.isfinite(extent_track)
+    if not is22 and n > 2 and np.any(np.isfinite(t)):
+        # The 2.0.3 tracks have analytic-signal transients at the ends.
+        trusted &= (t >= np.nanmin(t) + 0.25) & (t <= np.nanmax(t) - 0.25)
+    finite_t = t[np.isfinite(t)]
+    x_limits = (float(finite_t[0]), float(finite_t[-1])) if finite_t.size >= 2 and finite_t[-1] > finite_t[0] else None
+
+    def no_data(ax, text):
+        ax.text(0.5, 0.5, text, transform=ax.transAxes, ha="center", va="center", color="#94a3b8", fontsize=9.5)
+
     # ------------------------------------------------------------------
-    # Panel A: upper/lower excursion balance
+    # Panel A: upper/lower excursion (descriptor)
     # ------------------------------------------------------------------
     ax1 = fig.add_subplot(gs[0, 0])
-    _add_gradient_background(ax1, "#ffffff", "#f5fbff")
-
-    if result.excursion_centers_s.size:
-        ax1.plot(
-            result.excursion_centers_s,
-            result.upper_excursion_series_cents,
-            color=palette["extent"],
-            linewidth=2.35,
-            label="Upper excursion",
-            zorder=3,
-        )
-        ax1.plot(
-            result.excursion_centers_s,
-            result.lower_excursion_series_cents,
-            color=palette["rate"],
-            linewidth=2.35,
-            label="Lower excursion",
-            zorder=4,
-        )
-
-        ax1.fill_between(
-            result.excursion_centers_s,
-            result.upper_excursion_series_cents,
-            result.lower_excursion_series_cents,
-            color="#93c5fd",
-            alpha=0.08,
-            zorder=2,
-        )
-
+    asym = np.asarray(result.excursion_asymmetry_series_percent, dtype=float)
+    if result.excursion_centers_s.size and np.any(np.isfinite(asym)):
+        ax1.plot(result.excursion_centers_s, result.upper_excursion_series_cents, color=palette["extent"],
+                 linewidth=2.3, label="Upper excursion (cents)", zorder=3)
+        ax1.plot(result.excursion_centers_s, result.lower_excursion_series_cents, color=palette["rate"],
+                 linewidth=2.3, linestyle=(0, (5, 2)), label="Lower excursion (cents)", zorder=4)
+        top = float(np.nanmax([np.nanmax(result.upper_excursion_series_cents),
+                               np.nanmax(result.lower_excursion_series_cents)]))
+        ax1.set_ylim(0, max(1.0, 1.18 * top))
         ax1b = ax1.twinx()
-        ax1b.axhline(0, color="#64748b", linestyle="--", linewidth=0.9, alpha=0.55)
-        ax1b.plot(
-            result.excursion_centers_s,
-            result.excursion_asymmetry_series_percent,
-            color=palette["warning"],
-            linewidth=1.45,
-            alpha=0.72,
-            label="Asymmetry",
-            zorder=5,
-        )
-        ax1b.set_ylabel("Asymmetry (%)", color=palette["warning"], fontsize=8.6)
+        ax1b.axhline(0, color="#94a3b8", linestyle="--", linewidth=0.9, alpha=0.6)
+        ax1b.plot(result.excursion_centers_s, asym, color=palette["warning"], linewidth=1.5, alpha=0.9,
+                  label="Asymmetry (%)", zorder=5)
+        limit = float(min(100.0, max(20.0, 1.25 * np.nanmax(np.abs(asym)))))
+        ax1b.set_ylim(-limit, limit)
+        ax1b.set_ylabel("Asymmetry (%) = 100 (upper - lower) / (upper + lower)", color=palette["warning"], fontsize=8.2)
         ax1b.tick_params(axis="y", colors=palette["warning"], labelsize=7.8)
-        ax1b.spines["right"].set_color("#fca5a5")
-
+        for spine in ax1b.spines.values():
+            spine.set_color("#365f8a")
         lines_a, labels_a = ax1.get_legend_handles_labels()
         lines_b, labels_b = ax1b.get_legend_handles_labels()
-        leg1 = ax1.legend(
-            lines_a + lines_b,
-            labels_a + labels_b,
-            loc="lower right",
-            fontsize=7.5,
-        )
-        _style_legend(leg1)
-
-        _draw_small_note(
-            ax1,
-            "Balance around the de-drifted vibrato midline.",
-            x=0.03,
-            y=0.08,
-            fontsize=7.1,
-        )
+        _style_legend(ax1.legend(lines_a + lines_b, labels_a + labels_b, loc="lower right", fontsize=7.5))
     else:
-        ax1.text(
-            0.5,
-            0.5,
-            "Upper/lower excursion series not available",
-            transform=ax1.transAxes,
-            ha="center",
-            va="center",
-            color="#64748b",
-            fontsize=9.0,
-        )
-
-    _style_card_axis(
-        ax1,
-        "Upper/lower excursion balance",
-        xlabel="Time (s)",
-        ylabel="Mean excursion (cents)",
-    )
+        no_data(ax1, "Upper/lower excursion series not available")
+    _style_card_axis(ax1, "Upper and lower excursion (descriptor, not in the index)" if is22
+                     else "Upper/lower excursion balance", xlabel="Time (s)", ylabel="Mean excursion in 0.5 s (cents)")
+    if x_limits:
+        ax1.set_xlim(*x_limits)
 
     # ------------------------------------------------------------------
-    # Panel B: rolling rate/extent consistency
+    # Panel B: rolling consistency
     # ------------------------------------------------------------------
     ax2 = fig.add_subplot(gs[0, 1])
-    _add_gradient_background(ax2, "#ffffff", "#f6fff9")
-
-    if result.rolling_centers_s.size:
-        ax2.plot(
-            result.rolling_centers_s,
-            result.rolling_consistency_index,
-            color=palette["rolling"],
-            linewidth=2.55,
-            label="Rolling consistency",
-            zorder=4,
-        )
-        ax2.fill_between(
-            result.rolling_centers_s,
-            0,
-            result.rolling_consistency_index,
-            color=palette["rolling"],
-            alpha=0.14,
-            zorder=2,
-        )
-        ax2.plot(
-            result.rolling_centers_s,
-            result.rolling_instability_index,
-            color=palette["warning"],
-            linewidth=1.85,
-            alpha=0.82,
-            label="Rolling instability",
-            zorder=5,
-        )
-
-        _draw_small_note(
-            ax2,
-            f"Window: {_fmt(result.rolling_window_s, 2)} s | Step: {_fmt(result.rolling_step_s, 2)} s",
-            x=0.03,
-            y=0.96,
-            fontsize=7.3,
-        )
+    if result.rolling_centers_s.size and np.any(np.isfinite(result.rolling_consistency_index)):
+        ax2.plot(result.rolling_centers_s, result.rolling_consistency_index, color=palette["rolling"],
+                 linewidth=2.5, label="Rolling consistency", zorder=4)
+        ax2.plot(result.rolling_centers_s, result.rolling_instability_index, color=palette["warning"],
+                 linewidth=1.8, alpha=0.9, label="Rolling instability (100 - consistency)", zorder=5)
+        ax2.text(0.03, 0.06,
+                 f"Window {_fmt(result.rolling_window_s, 2)} s, step {_fmt(result.rolling_step_s, 2)} s; "
+                 f"mean consistency {_fmt(result.rolling_mean_consistency_index, 1)}",
+                 transform=ax2.transAxes, ha="left", va="bottom", fontsize=7.6, color="#dbeafe")
+        _style_legend(ax2.legend(loc="center left", fontsize=7.5))
     else:
-        ax2.text(
-            0.5,
-            0.5,
-            "Rolling analysis not available",
-            transform=ax2.transAxes,
-            ha="center",
-            va="center",
-            color="#64748b",
-            fontsize=9.0,
-        )
-
+        no_data(ax2, "Rolling analysis not available")
     ax2.set_ylim(0, 105)
-    _style_card_axis(
-        ax2,
-        "Rolling rate/extent consistency",
-        xlabel="Time (s)",
-        ylabel="Index (0-100)",
-    )
-    leg2 = ax2.legend(loc="lower left", fontsize=7.5)
-    _style_legend(leg2)
+    _style_card_axis(ax2, "Rolling rate/extent consistency", xlabel="Time (s)", ylabel="Index (0-100)")
+    if x_limits:
+        ax2.set_xlim(*x_limits)
 
     # ------------------------------------------------------------------
-    # Panel C: stability and phase-slip behavior
+    # Panel C: closeness to the stable core and phase slips
     # ------------------------------------------------------------------
     ax3 = fig.add_subplot(gs[0, 2])
-    _add_gradient_background(ax3, "#ffffff", "#f8f7ff")
-
-    if result.times_uniform.size:
-        ax3.plot(
-            result.times_uniform,
-            result.stability_score,
-            color=palette["stability"],
-            linewidth=2.45,
-            label="Stability score",
-            zorder=4,
-        )
-        ax3.fill_between(
-            result.times_uniform,
-            0,
-            result.stability_score,
-            color=palette["stability"],
-            alpha=0.12,
-            zorder=2,
-        )
-
-        if result.stable_mask.size == result.times_uniform.size and np.any(result.stable_mask):
-            stable_band = np.where(result.stable_mask, 1.0, np.nan)
-            ax3.fill_between(
-                result.times_uniform,
-                0,
-                stable_band,
-                color=palette["rolling"],
-                alpha=0.13,
-                label="Detected stable samples",
-                zorder=1,
-            )
-
-    ax3.axhline(0.55, color="#94a3b8", linestyle="--", linewidth=0.9, alpha=0.60)
-
+    if n:
+        score = _get_fixed_length(np.asarray(result.stability_score, dtype=float), n)
+        score = np.where(trusted, score, np.nan)
+        if result.stable_mask.size == n and np.any(result.stable_mask):
+            ax3.fill_between(t, 0, np.where(result.stable_mask, 1.0, np.nan), color=palette["rolling"],
+                             alpha=0.20, label="Stable samples", zorder=1)
+        ax3.plot(t, score, color=palette["stability"], linewidth=2.3,
+                 label="Closeness of extent and rate to the stable core", zorder=4)
+        _style_legend(ax3.legend(loc="upper right", fontsize=7.5))
     phase_text = (
         f"Phase-slip continuity: {_fmt(result.phase_continuity_index, 1)}\n"
-        f"Phase slips: {result.phase_slip_count}\n"
-        f"Slip fraction: {_fmt(result.phase_slip_fraction, 3)}\n"
-        f"Initial polarity: {_clean_label(result.initial_polarity)}"
+        f"Phase slips: {result.phase_slip_count}   slip fraction: {_fmt(result.phase_slip_fraction, 3)}"
     )
-    _draw_small_note(ax3, phase_text, x=0.03, y=0.96, fontsize=7.6)
-
-    ax3.set_ylim(-0.02, 1.08)
-    _style_card_axis(
-        ax3,
-        "Stability and phase-slip behavior",
-        xlabel="Time (s)",
-        ylabel="Normalized score",
-    )
-    leg3 = ax3.legend(loc="lower left", fontsize=7.5)
-    _style_legend(leg3)
+    ax3.text(0.03, 0.965, phase_text, transform=ax3.transAxes, ha="left", va="top", fontsize=7.8,
+             color="#dbeafe", linespacing=1.3)
+    ax3.set_ylim(-0.02, 1.36)
+    ax3.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+    _style_card_axis(ax3, "Stable core and phase slips", xlabel="Time (s)", ylabel="Score (0-1)")
+    if x_limits:
+        ax3.set_xlim(*x_limits)
 
     # ------------------------------------------------------------------
-    # Panel D: integrated score components
+    # Panel D: components
     # ------------------------------------------------------------------
     ax4 = fig.add_subplot(gs[1, 0])
-    _add_gradient_background(ax4, "#ffffff", "#fffaf4")
-
-    comp_labels = [
-        "Dynamic\nstability",
-        "Nonlinear\nregularity",
-        "Phase-slip\ncontinuity",
-        "Excursion\nbalance",
-        "AM/FM\nphase lock",
-        "Rolling\nconsistency",
-    ]
-    comp_values = np.array(
-        [
-            result.dynamic_stability_component,
-            result.nonlinear_regularity_component,
-            result.phase_continuity_component,
-            result.excursion_balance_component,
-            result.amfm_phase_locking_component,
-            result.rolling_consistency_component,
-        ],
-        dtype=float,
-    )
-
-    comp_colors = [
-        palette["stability"],
-        palette["rolling"],
-        palette["phase"],
-        palette["extent"],
-        palette["amplitude"],
-        palette["rate"],
-    ]
-
-    x = np.arange(len(comp_labels))
-    bars = ax4.bar(
-        x,
-        np.nan_to_num(comp_values, nan=0.0),
-        color=comp_colors,
-        alpha=0.86,
-        edgecolor="white",
-        linewidth=0.8,
-        zorder=3,
-    )
-
-    for bar, val, color in zip(bars, comp_values, comp_colors):
-        label = _fmt(val, 1)
-        y = 2.0 if not np.isfinite(val) else min(float(val) + 2.2, 102.0)
-        ax4.text(
-            bar.get_x() + bar.get_width() / 2.0,
-            y,
-            label,
-            ha="center",
-            va="bottom",
-            fontsize=7.7,
-            fontweight="bold",
-            color=color,
-            zorder=5,
-        )
-
-    ax4.set_xticks(x)
-    ax4.set_xticklabels(comp_labels, fontsize=7.5)
-    ax4.set_ylim(0, 108)
-    ax4.axhline(70, color="#94a3b8", linestyle="--", linewidth=0.85, alpha=0.45)
-    _style_card_axis(
-        ax4,
-        "Integrated score components",
-        xlabel="",
-        ylabel="Component score (0-100)",
-    )
+    if is22:
+        comp_labels = [
+            f"Dynamic\nstability\n(weight {CORE_FM_WEIGHTS['dynamic_stability']:.2f})",
+            f"Nonlinear\nregularity\n(weight {CORE_FM_WEIGHTS['nonlinear_regularity']:.2f})",
+            f"Phase-slip\ncontinuity\n(weight {CORE_FM_WEIGHTS['phase_slip_continuity']:.2f})",
+            f"Rolling\nconsistency\n(weight {CORE_FM_WEIGHTS['rolling_consistency']:.2f})",
+        ]
+        comp_values = [result.dynamic_stability_component, result.nonlinear_regularity_component,
+                       result.phase_continuity_component, result.rolling_consistency_component]
+        comp_colors = [palette["stability"], palette["rolling"], palette["phase"], palette["rate"]]
+        comp_title = "Core FM components"
+    else:
+        comp_labels = ["Dynamic\nstability", "Nonlinear\nregularity", "Phase-slip\ncontinuity",
+                       "Excursion\nbalance", "AM/FM\nphase lock", "Rolling\nconsistency"]
+        comp_values = [result.dynamic_stability_component, result.nonlinear_regularity_component,
+                       result.phase_continuity_component, result.excursion_balance_component,
+                       result.amfm_phase_locking_component, result.rolling_consistency_component]
+        comp_colors = [palette["stability"], palette["rolling"], palette["phase"], palette["extent"],
+                       palette["amplitude"], palette["rate"]]
+        comp_title = "Integrated score components"
+    comp_values = np.asarray(comp_values, dtype=float)
+    xs = np.arange(len(comp_labels))
+    for xi, val, color in zip(xs, comp_values, comp_colors):
+        if np.isfinite(val):
+            ax4.bar(xi, val, color=color, alpha=0.88, edgecolor="white", linewidth=0.8, zorder=3, width=0.72)
+            ax4.text(xi, min(float(val) + 2.0, 102.0), _fmt(val, 1), ha="center", va="bottom", fontsize=8.6,
+                     fontweight="bold", color=color, zorder=5)
+        else:
+            ax4.text(xi, 50.0, "not\navailable", ha="center", va="center", fontsize=8.6, color="#94a3b8", zorder=5)
+    ax4.set_xticks(xs)
+    ax4.set_xticklabels(comp_labels, fontsize=7.8)
+    ax4.set_xlim(-0.6, len(comp_labels) - 0.4)
+    ax4.set_ylim(0, 110)
+    _style_card_axis(ax4, comp_title, xlabel="", ylabel="Component score (0-100)")
 
     # ------------------------------------------------------------------
-    # Panel E: AM/FM phase locking
+    # Panel E: FM and AM components (descriptor), or excursion summary
     # ------------------------------------------------------------------
     ax5 = fig.add_subplot(gs[1, 1])
-    _add_gradient_background(ax5, "#ffffff", "#fff8fb")
-
-    has_am = (
-        result.amplitude_component_db is not None
-        and len(result.amplitude_component_db) == len(result.times_uniform)
-        and result.times_uniform.size > 0
-    )
-
+    has_am = (result.amplitude_component_db is not None and n > 0
+              and len(result.amplitude_component_db) == n and result.vibrato_component_cents.size == n)
     if has_am:
-        if result.vibrato_component_cents.size == len(result.times_uniform):
-            fm = result.vibrato_component_cents.copy()
+        fm = np.where(trusted, np.asarray(result.vibrato_component_cents, dtype=float), np.nan)
+        am = np.where(trusted, np.asarray(result.amplitude_component_db, dtype=float), np.nan)
+        ax5.plot(t, fm, color=palette["phase"], linewidth=1.8, label="FM component (cents, left axis)", zorder=3)
+        fm_lim = 1.25 * float(np.nanmax(np.abs(fm))) if np.any(np.isfinite(fm)) else 1.0
+        ax5.set_ylim(-max(fm_lim, 1.0), max(fm_lim, 1.0))
+        ax5b = ax5.twinx()
+        ax5b.plot(t, am, color=palette["amplitude"], linewidth=1.6, alpha=0.95,
+                  label="AM component of the RMS level (dB, right axis)", zorder=4)
+        am_lim = 1.25 * float(np.nanmax(np.abs(am))) if np.any(np.isfinite(am)) else 0.5
+        ax5b.set_ylim(-max(am_lim, 0.5), max(am_lim, 0.5))
+        ax5b.set_ylabel("AM component (dB)", color=palette["amplitude"], fontsize=8.6)
+        ax5b.tick_params(axis="y", colors=palette["amplitude"], labelsize=7.8)
+        for spine in ax5b.spines.values():
+            spine.set_color("#365f8a")
+        am_sd = float(getattr(result, "am_component_sd_db", np.nan))
+        if np.isfinite(result.amfm_phase_locking_value):
+            am_text = (f"PLV = {_fmt(result.amfm_phase_locking_value, 2)}   "
+                       f"AM lag = {_fmt(result.amfm_phase_lag_degrees, 0)} deg")
+            if np.isfinite(am_sd):
+                am_text += f"   AM SD = {am_sd:.2f} dB"
+        elif is22 and np.isfinite(am_sd):
+            am_text = f"No measurable amplitude modulation (AM SD = {am_sd:.3f} dB); PLV not reported"
         else:
-            fm = result.dynamic_extent_cents.copy()
-
-        am = result.amplitude_component_db.copy()
-
-        valid_fm = np.isfinite(fm)
-        valid_am = np.isfinite(am)
-
-        if np.sum(valid_fm) >= 3:
-            fm[valid_fm] = (
-                (fm[valid_fm] - np.nanmean(fm[valid_fm]))
-                / (np.nanstd(fm[valid_fm]) + 1e-12)
-            )
-
-        if np.sum(valid_am) >= 3:
-            am[valid_am] = (
-                (am[valid_am] - np.nanmean(am[valid_am]))
-                / (np.nanstd(am[valid_am]) + 1e-12)
-            )
-
-        ax5.plot(
-            result.times_uniform,
-            fm,
-            color=palette["phase"],
-            linewidth=1.95,
-            label="FM component (z)",
-            zorder=3,
-        )
-        ax5.plot(
-            result.times_uniform,
-            am,
-            color=palette["amplitude"],
-            linewidth=1.95,
-            label="AM component (z)",
-            zorder=4,
-        )
-
-        plv_text = (
-            f"PLV = {_fmt(result.amfm_phase_locking_value, 2)}\n"
-            f"{_clean_label(result.amfm_phase_stability_label)}"
-        )
-        _draw_small_note(ax5, plv_text, x=0.03, y=0.96, fontsize=7.6)
-
-        _style_card_axis(
-            ax5,
-            "AM/FM phase locking",
-            xlabel="Time (s)",
-            ylabel="Normalized component",
-        )
-        leg5 = ax5.legend(loc="lower left", fontsize=7.5)
-        _style_legend(leg5)
-
+            am_text = "PLV not available"
+        ax5.text(0.03, 0.965, am_text, transform=ax5.transAxes, ha="left", va="top", fontsize=7.8, color="#dbeafe")
+        lines_a, labels_a = ax5.get_legend_handles_labels()
+        lines_b, labels_b = ax5b.get_legend_handles_labels()
+        _style_legend(ax5.legend(lines_a + lines_b, labels_a + labels_b, loc="lower left", fontsize=7.3))
+        _style_card_axis(ax5, "FM and AM components (descriptor, not in the index)" if is22 else "AM/FM phase locking",
+                         xlabel="Time (s)", ylabel="FM component (cents)")
+        if x_limits:
+            ax5.set_xlim(*x_limits)
     else:
-        labels = ["Upper", "Lower"]
         values = [result.upper_excursion_mean_cents, result.lower_excursion_mean_cents]
         colors = [palette["extent"], palette["rate"]]
-
-        bars = ax5.bar(
-            labels,
-            np.nan_to_num(values, nan=0.0),
-            color=colors,
-            alpha=0.86,
-            edgecolor="white",
-            linewidth=0.8,
-            zorder=3,
-        )
-
-        for bar, val, color in zip(bars, values, colors):
-            y = 2.0 if not np.isfinite(val) else float(val) + 1.0
-            ax5.text(
-                bar.get_x() + bar.get_width() / 2.0,
-                y,
-                _fmt(val, 1),
-                ha="center",
-                va="bottom",
-                fontsize=8.2,
-                fontweight="bold",
-                color=color,
-            )
-
-        _draw_small_note(
-            ax5,
-            f"Excursion balance: {_clean_label(result.excursion_balance_label)}",
-            x=0.03,
-            y=0.96,
-            fontsize=7.6,
-        )
-
-        _style_card_axis(
-            ax5,
-            "Excursion balance summary",
-            xlabel="Excursion side",
-            ylabel="Mean excursion (cents)",
-        )
+        for xi, (val, color) in enumerate(zip(values, colors)):
+            if np.isfinite(val):
+                ax5.bar(xi, val, color=color, alpha=0.88, edgecolor="white", linewidth=0.8, zorder=3, width=0.6)
+                ax5.text(xi, float(val) * 1.02, _fmt(val, 1), ha="center", va="bottom", fontsize=8.6,
+                         fontweight="bold", color=color)
+            else:
+                ax5.text(xi, 0.5, "not\navailable", ha="center", va="center", fontsize=8.6, color="#94a3b8")
+        ax5.set_xticks([0, 1])
+        ax5.set_xticklabels(["Upper", "Lower"], fontsize=8.6)
+        ax5.set_xlim(-0.7, 1.7)
+        finite_vals = [v for v in values if np.isfinite(v)]
+        ax5.set_ylim(0, 1.2 * max(finite_vals) if finite_vals else 1.0)
+        ax5.text(0.03, 0.965,
+                 f"Asymmetry {_fmt(result.excursion_asymmetry_percent, 1)} %  "
+                 f"({_clean_label(result.excursion_balance_label)}); no audio level supplied",
+                 transform=ax5.transAxes, ha="left", va="top", fontsize=7.8, color="#dbeafe")
+        _style_card_axis(ax5, "Mean upper and lower excursion (descriptor)" if is22 else "Excursion balance summary",
+                         xlabel="", ylabel="Mean excursion (cents)")
 
     # ------------------------------------------------------------------
-    # Panel F: compact integrated summary
+    # Panel F: summary
     # ------------------------------------------------------------------
     ax6 = fig.add_subplot(gs[1, 2])
-    _add_gradient_background(ax6, "#ffffff", "#f7fbff")
+    ax6.set_facecolor("#0a1728")
     ax6.axis("off")
     ax6.set_xlim(0, 1)
     ax6.set_ylim(0, 1)
 
-    gauge_ax = ax6.inset_axes([0.06, 0.790, 0.88, 0.165])
-    _draw_compact_gauge(
-        gauge_ax,
-        result.extended_vibrato_organization_index
-        if np.isfinite(result.extended_vibrato_organization_index)
-        else result.integrated_regularity_index,
-        title="Extended organization",
-    )
+    if is22:
+        gauge_value, gauge_title, gauge_label = result.core_fm_regularity_index, "Core FM regularity (0-100)", result.core_fm_label
+    else:
+        gauge_value = (result.extended_vibrato_organization_index
+                       if np.isfinite(result.extended_vibrato_organization_index) else result.integrated_regularity_index)
+        gauge_title, gauge_label = "Extended organization (0-100)", result.integrated_label
+    gauge_ax = ax6.inset_axes([0.04, 0.800, 0.92, 0.175])
+    _draw_compact_gauge(gauge_ax, gauge_value, title=gauge_title,
+                        low_text="less regular" if is22 else "less organized",
+                        high_text="more regular" if is22 else "more organized")
 
-    summary_rows = [
-        ["Label", _clean_label(result.integrated_label)],
-        ["Reliability", _clean_label(result.reliability_label)],
-        ["Excerpt", _clean_label(result.excerpt_kind)],
-        ["Initial polarity", _clean_label(result.initial_polarity)],
-        ["Phase-slip cont.", _fmt(result.phase_continuity_index, 1)],
-        ["Phase slips", str(result.phase_slip_count)],
-        ["Excursion asym.", f"{_fmt(result.excursion_asymmetry_percent, 1)}%"],
-        ["AM/FM PLV", _fmt(result.amfm_phase_locking_value, 2)],
-        ["Rolling instability", _fmt(result.rolling_mean_instability_index, 1)],
-    ]
+    if is22:
+        if np.isfinite(result.amfm_phase_locking_value):
+            am_cell = _fmt(result.amfm_phase_locking_value, 2)
+        else:
+            am_cell = _clean_label(result.amfm_phase_stability_label)
+        summary_rows = [
+            ["Label", _clean_label(gauge_label)],
+            ["Reliability", _clean_label(result.reliability_label)],
+            ["Excerpt", _clean_label(result.excerpt_kind)],
+            ["Regions scored", f"{int(getattr(result, 'regions_scored', 1))} of {int(getattr(result, 'regions_total', 1))}"],
+            ["CV rate / CV half-extent (%)",
+             f"{_fmt(getattr(result, 'dynamic_stability_cv_rate_percent', np.nan), 1)} / "
+             f"{_fmt(getattr(result, 'dynamic_stability_cv_extent_percent', np.nan), 1)}"],
+            ["Phase slips", str(result.phase_slip_count)],
+            ["Rolling instability", _fmt(result.rolling_mean_instability_index, 1)],
+            ["Excursion asymmetry (%)", _fmt(result.excursion_asymmetry_percent, 1)],
+            ["AM/FM PLV", am_cell],
+        ]
+    else:
+        summary_rows = [
+            ["Label", _clean_label(gauge_label)],
+            ["Reliability", _clean_label(result.reliability_label)],
+            ["Excerpt", _clean_label(result.excerpt_kind)],
+            ["Initial polarity", _clean_label(result.initial_polarity)],
+            ["Phase-slip continuity", _fmt(result.phase_continuity_index, 1)],
+            ["Phase slips", str(result.phase_slip_count)],
+            ["Excursion asymmetry (%)", _fmt(result.excursion_asymmetry_percent, 1)],
+            ["AM/FM PLV", _fmt(result.amfm_phase_locking_value, 2)],
+            ["Rolling instability", _fmt(result.rolling_mean_instability_index, 1)],
+        ]
+        if result.integrated_score_adjustment_note:
+            summary_rows.append(["Uncapped score", _fmt(result.integrated_uncapped_index, 1)])
+    summary_rows = [[name, str(value)] for name, value in summary_rows]
 
-    if result.integrated_score_adjustment_note:
-        summary_rows.append(["Uncapped score", _fmt(result.integrated_uncapped_index, 1)])
-
-    table_ax = ax6.inset_axes([0.05, 0.345, 0.90, 0.390])
+    table_ax = ax6.inset_axes([0.04, 0.335, 0.92, 0.430])
     table_ax.axis("off")
-
-    tbl = table_ax.table(
-        cellText=summary_rows,
-        colLabels=["Metric", "Value"],
-        loc="upper left",
-        cellLoc="left",
-        colLoc="left",
-        bbox=[0, 0, 1, 1],
-    )
+    tbl = table_ax.table(cellText=summary_rows, colLabels=["Measure", "Value"], loc="upper left",
+                         cellLoc="left", colLoc="left", bbox=[0, 0, 1, 1], colWidths=[0.46, 0.54])
     tbl.auto_set_font_size(False)
-    tbl.set_fontsize(7.0)
-
+    tbl.set_fontsize(8.2)
     for (row, col), cell in tbl.get_celld().items():
         cell.set_edgecolor("#365f8a")
         cell.set_linewidth(0.65)
-
         if row == 0:
             cell.set_facecolor("#1e3a5f")
             cell.set_text_props(fontweight="bold", color="#edf4ff")
         else:
             cell.set_facecolor("#0b1a2e" if row % 2 == 1 else "#10243a")
-            if col == 1:
-                cell.set_text_props(color="#dbeafe", fontweight="bold")
-            else:
-                cell.set_text_props(color="#b7c9e6")
+            cell.set_text_props(color="#dbeafe" if col == 1 else "#b7c9e6",
+                                fontweight="bold" if col == 1 else "normal")
+            # A long value keeps to one line in a smaller size.
+            if len(cell.get_text().get_text()) > 28:
+                cell.set_fontsize(6.6)
 
     feedback_lines = list(result.feedback_lines)
-
-    if result.integrated_score_adjustment_note:
+    if not is22 and result.integrated_score_adjustment_note:
         feedback_lines.append(
             "Score interpreted conservatively because this ROI is dynamically fragmented or transition-rich."
         )
+    feedback_text = (_wrap_feedback(feedback_lines, width=74, max_bullets=3, max_lines=6)
+                     if feedback_lines else "• No interpretation available for this selection.")
+    ax6.text(0.04, 0.300, "Feedback", transform=ax6.transAxes, ha="left", va="top", fontsize=9.0,
+             fontweight="bold", color="#edf4ff")
+    ax6.text(0.04, 0.262, feedback_text, transform=ax6.transAxes, ha="left", va="top", fontsize=7.8,
+             color="#edf4ff", linespacing=1.2)
 
-    if feedback_lines:
-        feedback_text = _wrap_feedback(
-            feedback_lines,
-            width=68,
-            max_bullets=3,
-            max_lines=7,
-        )
+    if is22:
+        footer = ("Core FM = 0.25 dynamic stability + 0.20 nonlinear regularity + 0.10 phase-slip continuity + "
+                  "0.45 rolling consistency. The weights are a convention. All four components are required.")
     else:
-        feedback_text = "• Integrated interpretation unavailable for this selection."
-
-    feedback_ax = ax6.inset_axes([0.05, 0.085, 0.90, 0.205])
-    feedback_ax.axis("off")
-    feedback_ax.text(
-        0.00,
-        1.00,
-        "Feedback",
-        transform=feedback_ax.transAxes,
-        ha="left",
-        va="top",
-        fontsize=8.4,
-        fontweight="bold",
-        color="#edf4ff",
-    )
-    feedback_ax.text(
-        0.00,
-        0.78,
-        feedback_text,
-        transform=feedback_ax.transAxes,
-        ha="left",
-        va="top",
-        fontsize=7.0,
-        color="#edf4ff",
-        linespacing=1.13,
-        bbox=dict(
-            boxstyle="round,pad=0.32",
-            facecolor="#0b1a2e",
-            edgecolor="#365f8a",
-            alpha=0.98,
-        ),
-    )
-
-    ax6.text(
-        0.05,
-        0.030,
-        "Extended organization combines dynamic, nonlinear, phase, excursion, AM/FM, and rolling-consistency components.",
-        transform=ax6.transAxes,
-        ha="left",
-        va="bottom",
-        fontsize=6.7,
-        color="#b7c9e6",
-    )
+        footer = ("Extended organization (2.0.3) combines dynamic, nonlinear, phase, excursion, AM/FM and "
+                  "rolling-consistency components; missing components are reweighted.")
+    ax6.text(0.04, 0.012, textwrap.fill(footer, width=92), transform=ax6.transAxes, ha="left", va="bottom",
+             fontsize=7.0, color="#b7c9e6", linespacing=1.2)
 
     if save_path is None:
         save_path = "integrated_vibrato_regularity.png"
-
-    fig.savefig(save_path, dpi=300, bbox_inches="tight", facecolor=fig.get_facecolor())
+    # Fixed page size (18.5 x 11.4 in at 300 dpi = 5550 x 3420 px).
+    fig.savefig(save_path, dpi=300, facecolor=fig.get_facecolor())
 
     if show_figure:
         plt.show()

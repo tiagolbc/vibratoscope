@@ -32,6 +32,8 @@ ADVANCED_ANALYSIS_DEFAULTS: Dict[str, Any] = {
     "source_filter_amfm_max_harmonic": 12,
     "source_filter_amfm_max_frequency_hz": 5000.0,
     "source_filter_amfm_window_ms": 46.0,
+    # 2.2.0: the window actually used is min(window_ms, window_periods / median F0).
+    "source_filter_amfm_window_periods": 6.0,
     "source_filter_amfm_step_ms": 5.0,
     "source_filter_amfm_bandpass_low_hz": 2.0,
     "source_filter_amfm_bandpass_high_hz": 15.0,
@@ -114,11 +116,11 @@ ADVANCED_ANALYSIS_OPTION_HELP: Dict[str, str] = {
     "enable_source_filter_amfm": (
         "Experimental source-filter AM/FM coupling\n\n"
         "What it is:\n"
-        "This optional experimental layer tries to separate observed amplitude modulation from amplitude modulation that can be predicted by source-filter interaction.\n\n"
+        "This optional experimental layer separates the amplitude modulation of each harmonic into the part that a fixed spectral envelope predicts (an instantaneous function of F0) and the rest.\n\n"
         "Why it matters:\n"
         "Amplitude modulation in vibrato may occur because frequency-modulated harmonics move through vocal-tract resonances. Therefore, observed AM is not automatically proof of active amplitude vibrato.\n\n"
         "What it adds:\n"
-        "It estimates observed harmonic-level AM, predicted AM from harmonic-resonance interaction, residual AM, and coupling metrics between FM and each AM layer.\n\n"
+        "It estimates observed harmonic-level AM, the AM predicted by a fixed spectral envelope, the remainder, and coupling between FM and AM at 1x and 2x the vibrato rate, with p-values that use the number of vibrato cycles.\n\n"
         "Important:\n"
         "This is experimental and should not be treated as a validated clinical or pedagogical score. It is most appropriate for controlled recordings and sustained vowels."
     ),
@@ -132,7 +134,7 @@ ADVANCED_ANALYSIS_OPTION_HELP: Dict[str, str] = {
     ),
     "source_filter_amfm_window_ms": (
         "Source-filter AM/FM analysis window (ms)\n\n"
-        "Window length used for short-time spectral analysis. Longer windows improve frequency resolution but blur rapid changes. Shorter windows improve time resolution but reduce harmonic precision."
+        "Upper limit of the window used to measure harmonic levels. The window actually used is the shorter of this value and six periods of the median F0. Each harmonic is followed in frequency before windowing, so vibrato itself does not lower the measured level. Longer windows blur amplitude changes at twice the vibrato rate."
     ),
     "source_filter_amfm_step_ms": (
         "Source-filter AM/FM time step (ms)\n\n"
@@ -140,7 +142,7 @@ ADVANCED_ANALYSIS_OPTION_HELP: Dict[str, str] = {
     ),
     "source_filter_amfm_bandpass_low_hz": (
         "Source-filter AM/FM band-pass low cut (Hz)\n\n"
-        "Lower cutoff used to isolate amplitude modulation in the vibrato range after slow loudness changes are removed."
+        "Lower cutoff used to isolate amplitude modulation in the vibrato range. Slower loudness changes (crescendo, decrescendo) are removed from every summary value."
     ),
     "source_filter_amfm_bandpass_high_hz": (
         "Source-filter AM/FM band-pass high cut (Hz)\n\n"
@@ -156,6 +158,6 @@ ADVANCED_ANALYSIS_OPTION_HELP: Dict[str, str] = {
 ADVANCED_CREDITS_ADDITION = (
     "\n\nAdditional optional advanced layers implemented independently in Vibrato Scope include:\n"
     "• Modulation Shape analysis: a DAFmod-inspired, transparent description of sinusoidal purity, modulation-spectrum concentration, waveform similarity, and non-sinusoidal vibrato shape.\n"
-    "• Experimental Source-filter AM/FM analysis: an optional layer that distinguishes observed amplitude modulation from amplitude modulation predicted by harmonic-resonance interaction.\n\n"
+    "• Experimental Source-filter AM/FM analysis: an optional layer that describes how much of the observed amplitude modulation is predicted by harmonics moving through a fixed spectral envelope.\n\n"
     "Important note: these layers are optional research descriptors. They do not replace the standard cycle-based, dynamic, nonlinear, or integrated outputs."
 )

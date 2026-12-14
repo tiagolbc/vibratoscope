@@ -1,14 +1,34 @@
-"""Core FM regularity index as calibrated in VibratoScope Web 0.9.9.
+"""Cycle-based Core FM regularity index (``CoreFM_Web099``).
 
 Author: Tiago Lima Bicalho Cruz
 
-This module is a numerical port of the cycle-based Core FM of VibratoScope
-Web 0.9.9 (developed with Peter Pabon). It is reported as a separate index,
-``CoreFM_Web099``. The published desktop Core FM (VibratoScope 2.0.3,
-``vibrato_integrated_regularity.py``) is unchanged and remains the default.
-The two indices share the component weights (0.25, 0.20, 0.10, 0.45) but
-not the definitions of the components, so their values are not
-interchangeable and their agreement is not a validation of either.
+This module started as a numerical port of the cycle-based Core FM of
+VibratoScope Web 0.9.9 (developed with Peter Pabon).  It is reported as a
+separate index, ``CoreFM_Web099``, next to the desktop Core FM of
+``vibrato_integrated_regularity.py``.  The two indices share the component
+weights (0.25, 0.20, 0.10, 0.45), which are a convention and were not derived
+from data, and from 2.2.0 the same label thresholds, but not the definitions
+of the components, so their values are not interchangeable and their
+agreement is not a validation of either.
+
+VibratoScope 2.2.0 changed the following, so values differ from the web
+application and from 2.1.x (the keys keep the name ``CoreFM_Web099``):
+
+* every selected region is scored on its own and the regions are combined
+  with their durations as weights;
+* the vibrato component of a region is band-passed after removing the
+  straight line through the region, and the first and last vibrato period
+  of the region are not used (filter start-up);
+* phase continuity is measured on the band-passed component (2.5-12 Hz)
+  with the phase-slip detector of the desktop dynamics layer, and the index
+  is a function of the slip fraction alone;
+* vibrato must be present: a region whose vibrato component stays below a
+  half-extent of 10 cents gives "no vibrato detected";
+* local perturbation is taken between consecutive cycles of the same anchor
+  (peak to peak, trough to trough), which do not overlap;
+* every component needs all of its terms and the index needs all four
+  components: a missing one gives NaN and a note, never a reweighted sum;
+* sample entropy without a single match is NaN.
 
 Components (all on 0-100):
 
@@ -18,20 +38,27 @@ Components (all on 0-100):
 * Nonlinear regularity: 0.35 x inverse(SampEn excess, 1.0) + 0.20 x
   inverse(CV rate, 25 %) + 0.15 x inverse(CV extent, 50 %) + 0.15 x
   inverse(local rate perturbation, 20 %) + 0.15 x inverse(local extent
-  perturbation, 50 %). SampEn (m = 2, r = 0.2 SD) uses an embedding delay
-  of one quarter of the vibrato period and is scored as the positive excess
+  perturbation, 50 %).  Only the first term is nonlinear; the other 65 % are
+  cycle statistics.  SampEn (m = 2, r = 0.2 SD) uses an embedding delay of
+  one quarter of the vibrato period and is scored as the positive excess
   over the SampEn of a strictly periodic reference (four-harmonic least-
   squares fit with one constant repetition frequency and linear drift),
-  processed by the same filter. A fixed asymmetric shape therefore is not
+  processed by the same filter.  A fixed asymmetric shape therefore is not
   penalized.
-* Phase continuity: fraction of samples whose analytic-phase increment over
-  one vibrato period departs from the increment expected from the cycle
-  rate by more than pi/4; index = 100 x (1 - fraction / 0.20).
+* Phase continuity: phase advance of the analytic signal of the vibrato
+  component over half a period, compared with the advance expected from the
+  running median rate over five periods.  A sample is a slip when the excess
+  reaches 0.15 cycle and is at least 1.5 times the one-period excess at the
+  same instant (a slip is brief; a cycle of different length is not).
+  index = 100 x (1 - min(slip fraction / 0.20, 1)), the same function of the
+  slip fraction as the phase component of the desktop Core FM.
 * Rolling consistency: 100 minus the mean instability of 0.5 s windows
-  (step 0.1 s) of complete cycles (local CVs and window-to-window drift).
+  (step 0.1 s) of complete cycles (local CVs and change of the window mean
+  against the window 0.1 s earlier).
 
-inverse(x, cap) = clip(100 x (1 - |x| / cap), 0, 100). Labels: >= 80 high,
->= 65 moderate-to-high, >= 50 moderate/variable, otherwise low or unstable.
+inverse(x, cap) = clip(100 x (1 - |x| / cap), 0, 100).  Labels: >= 85 high,
+>= 70 moderately high, >= 55 moderate, >= 40 low-to-moderate, otherwise low
+regularity (the thresholds of the desktop Core FM).
 """
 
 from __future__ import annotations
@@ -41,8 +68,23 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.signal import lfilter
 
+DEFINITIONS_VERSION = "2.2.0"
 SAMPEN_EXCESS_CAP = 1.0
 CORE_WEIGHTS = (0.25, 0.20, 0.10, 0.45)
+LABEL_THRESHOLDS = ((85.0, "high regularity"), (70.0, "moderately high regularity"),
+                    (55.0, "moderate regularity"), (40.0, "low-to-moderate regularity"))
+MIN_CYCLES = 4
+# Vibrato is taken as present in a region when the 90th percentile of the
+# envelope of its vibrato component reaches this half-extent (the floor of
+# the cycle analysis and of the desktop dynamics layer).
+MIN_VIBRATO_HALF_EXTENT_CENTS = 10.0
+# Band of the component used for phase continuity (wider than the 3-9 Hz
+# measurement band, so that a phase slip is not smoothed over a whole cycle).
+PHASE_BAND_HZ = (2.5, 12.0)
+PHASE_SLIP_FRACTION_CAP = 0.20
+PHASE_SLIP_MIN_CYCLES = 0.15
+PHASE_SLIP_WINDOW_CYCLES = 0.5
+PHASE_SLIP_LOCALISATION_RATIO = 1.5
 
 
 # ---------------------------------------------------------------------------
@@ -83,12 +125,22 @@ def inverse_score(value, cap) -> float:
 
 
 def weighted_mean(values, weights) -> float:
+    """Weighted mean over the finite values (weights renormalized)."""
     s = w = 0.0
     for v, k in zip(values, weights):
         if np.isfinite(v) and np.isfinite(k) and k > 0:
             s += v * k
             w += k
     return float(np.clip(s / w, 0.0, 100.0)) if w > 0 else np.nan
+
+
+def strict_weighted_mean(values, weights) -> float:
+    """Weighted mean that needs every value: NaN when one is missing (2.2.0)."""
+    values = np.asarray(values, dtype=float)
+    weights = np.asarray(weights, dtype=float)
+    if values.size == 0 or not np.all(np.isfinite(values)):
+        return np.nan
+    return float(np.clip(np.sum(values * weights) / np.sum(weights), 0.0, 100.0))
 
 
 def local_perturbation_percent(values) -> float:
@@ -99,16 +151,34 @@ def local_perturbation_percent(values) -> float:
     return float(100.0 * np.mean(np.abs(np.diff(v))) / abs(m)) if m != 0 else np.nan
 
 
-def label_core_fm(score) -> str:
+def same_anchor_perturbation_percent(cycles: Sequence[Dict], key: str) -> float:
+    """Local perturbation between consecutive cycles of the same anchor (2.2.0).
+
+    Complete-cycle windows are listed one per half-cycle, so neighbours in
+    the list share a half-cycle and their difference is about half of the
+    difference between whole consecutive cycles.  Peak-anchored and
+    trough-anchored windows are each a series of non-overlapping cycles; the
+    result is the mean of the two series.
+    """
+    anchors = [c.get("anchor_kind") for c in cycles]
+    if any(a is None for a in anchors):
+        groups = [list(cycles[0::2]), list(cycles[1::2])]
+    else:
+        groups = [[c for c in cycles if c.get("anchor_kind") == a] for a in dict.fromkeys(anchors)]
+    vals = [local_perturbation_percent([c[key] for c in g]) for g in groups]
+    vals = [v for v in vals if np.isfinite(v)]
+    return float(np.mean(vals)) if vals else np.nan
+
+
+def label_core_fm(score, vibrato_detected: bool = True) -> str:
+    if not vibrato_detected:
+        return "no vibrato detected"
     if not np.isfinite(score):
         return "not available"
-    if score >= 80:
-        return "high regularity"
-    if score >= 65:
-        return "moderate-to-high regularity"
-    if score >= 50:
-        return "moderate/variable"
-    return "low or unstable regularity"
+    for threshold, label in LABEL_THRESHOLDS:
+        if score >= threshold:
+            return label
+    return "low regularity"
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +234,40 @@ def moving_average_nan(x, window=3) -> np.ndarray:
         if seg.size:
             out[i] = seg.mean()
     return out
+
+
+def _remove_line(x) -> np.ndarray:
+    """x minus its least-squares straight line (finite samples)."""
+    x = np.asarray(x, dtype=float)
+    ok = np.isfinite(x)
+    if ok.sum() < 2:
+        return x.copy()
+    idx = np.arange(x.size, dtype=float)
+    slope, intercept = np.polyfit(idx[ok], x[ok], 1)
+    return x - (slope * idx + intercept)
+
+
+def region_vibrato_component(cents, fs, low=3.0, high=9.0) -> np.ndarray:
+    """Vibrato component of one region (2.2.0).
+
+    The straight line through the region is removed before the band-pass,
+    so the level of the region against the rest of the file (another note, a
+    file median) and its slope do not start the filters with a step.  The
+    first vibrato period after the start and before the end still carries
+    the filter start-up and is left out by the caller.
+    """
+    return moving_average_nan(bandpass_vibrato_contour(_remove_line(cents), fs, low, high), 3)
+
+
+def _trim_edges(x, n_trim: int) -> np.ndarray:
+    """NaN in the first and last n_trim samples of the finite span of x."""
+    x = np.asarray(x, dtype=float).copy()
+    ok = np.flatnonzero(np.isfinite(x))
+    if ok.size == 0 or n_trim <= 0:
+        return x
+    x[:ok[0] + n_trim] = np.nan
+    x[max(0, ok[-1] - n_trim + 1):] = np.nan
+    return x
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +332,11 @@ def stable_cycle_subset(cycles: Sequence[Dict]) -> Dict:
 # ---------------------------------------------------------------------------
 
 def sample_entropy_delay(x, m=2, rf=0.2, tau=1) -> float:
+    """SampEn(m, r = rf x SD) with embedding delay tau, Chebyshev distance.
+
+    2.2.0: NaN when no template of length m + 1 matches (the entropy is not
+    defined then; the value log(B) returned before was 0 for B = 1).
+    """
     x = np.asarray(x, dtype=float)
     n = x.size
     span = m * tau
@@ -251,20 +360,28 @@ def sample_entropy_delay(x, m=2, rf=0.2, tau=1) -> float:
         A += int(np.sum(match & (np.abs(nxt[a + 1:] - nxt[a]) <= tol)))
     if A > 0 and B > 0:
         return float(-np.log(A / B))
-    return float(np.log(B)) if B > 0 else np.nan
+    return np.nan
 
 
-def calibrated_entropy(component, fs, cycles, times, raw) -> Dict:
+def calibrated_entropy(component, fs, cycles, times, raw, trim_samples: int = 0) -> Dict:
+    """SampEn of the component and of its periodic reference.
+
+    component : vibrato component of the region (NaN where not used).
+    raw : contour of the region in cents; the reference is fitted to it and
+        passed through region_vibrato_component, then cut like the component.
+    2.2.0: ``excess`` is NaN when the reference is not available (it was the
+    observed SampEn, a different quantity).
+    """
     rate = _median([c["rate_hz"] for c in cycles])
     tau = max(1, int(round(fs / (4 * rate)))) if np.isfinite(rate) and rate > 0 and fs > 0 else 1
+    component = np.asarray(component, dtype=float)
     observed = sample_entropy_delay(component, 2, 0.2, tau)
-    out = {"observed": observed, "reference": np.nan, "excess": observed, "delay_samples": tau,
+    out = {"observed": observed, "reference": np.nan, "excess": np.nan, "delay_samples": tau,
            "available": False}
     if not np.isfinite(observed) or not (rate > 0):
         return out
     times = np.asarray(times, dtype=float)
     raw = np.asarray(raw, dtype=float)
-    component = np.asarray(component, dtype=float)
     origin, span = times[0], times[-1] - times[0]
     kind = cycles[0].get("anchor_kind") if cycles else None
     events = [c["start_time_s"] for c in cycles if c.get("anchor_kind") == kind and np.isfinite(c["start_time_s"])]
@@ -299,11 +416,12 @@ def calibrated_entropy(component, fs, cycles, times, raw) -> Dict:
     ref_raw = np.full(times.size, np.nan)
     ok = np.isfinite(raw)
     ref_raw[ok] = features(times[ok]) @ coef
-    ref = moving_average_nan(bandpass_vibrato_contour(ref_raw, fs, 3.0, 9.0), 3)
+    ref = region_vibrato_component(ref_raw, fs, 3.0, 9.0)
     ref[~np.isfinite(component)] = np.nan
     reference = sample_entropy_delay(ref, 2, 0.2, tau)
-    out.update({"reference": reference, "frequency_hz": freq, "available": bool(np.isfinite(reference)),
-                "excess": max(0.0, observed - reference) if np.isfinite(reference) else observed})
+    if np.isfinite(reference):
+        out.update({"reference": reference, "frequency_hz": freq, "available": True,
+                    "excess": max(0.0, observed - reference)})
     return out
 
 
@@ -336,66 +454,79 @@ def _rolling_median(x, window):
     return np.array([_median(x[max(0, i - half):min(x.size, i + half + 1)]) for i in range(x.size)])
 
 
-def phase_continuity(raw, fs, cycles, times) -> Dict:
-    raw = np.asarray(raw, dtype=float)
-    times = np.asarray(times, dtype=float)
-    rate_t = np.array([c["center_time_s"] for c in cycles], dtype=float)
-    rates = _rolling_median([c["rate_hz"] for c in cycles], 9)
-    nominal = _median(rates)
-    thr = np.pi / 4
-    evaluated = slips = segments = 0
-    filled = raw.copy()
-    i = 0
-    n = filled.size
-    while i < n:
-        if np.isfinite(filled[i]):
-            i += 1
+def _odd(n: int) -> int:
+    n = int(max(1, n))
+    return n if n % 2 == 1 else n + 1
+
+
+def _centred_mean(x, window: int) -> np.ndarray:
+    """Centred moving average; the window shrinks symmetrically at the ends."""
+    x = np.asarray(x, dtype=float)
+    half = window // 2
+    c = np.concatenate([[0.0], np.cumsum(x)])
+    idx = np.arange(x.size)
+    h = np.minimum(np.minimum(idx, x.size - 1 - idx), half)
+    return (c[idx + h + 1] - c[idx - h]) / (2 * h + 1)
+
+
+def phase_continuity(component, fs, cycles) -> Dict:
+    """Phase-slip continuity of the vibrato component (2.2.0).
+
+    The analytic signal is taken from the band-passed vibrato component, so
+    pitch movement below the vibrato band and tracker noise above it do not
+    enter (2.1.x used the raw contour after removing a straight line).  The
+    detector is that of the desktop dynamics layer: the mean instantaneous
+    rate over half a period against the running median, over five periods,
+    of the one-period mean rate.  A sample is a slip when the phase excess
+    over the short window reaches PHASE_SLIP_MIN_CYCLES and the short-window
+    deviation is at least PHASE_SLIP_LOCALISATION_RATIO times the one-period
+    deviation.  The index is 100 x (1 - min(slip fraction / 0.20, 1)); it does
+    not use the typical size of the deviation, which is not zero for a
+    periodic non-sinusoidal waveform.  Returns index, slip_fraction,
+    slip_count (events), evaluated_samples, segments.
+    """
+    component = np.asarray(component, dtype=float)
+    nominal = _median([c["rate_hz"] for c in cycles])
+    out = {"index": np.nan, "slip_fraction": np.nan, "slip_count": 0, "evaluated_samples": 0, "segments": 0}
+    if not (np.isfinite(nominal) and nominal > 0 and fs > 0):
+        return out
+    period = max(3, int(round(fs / nominal)))
+    short_window = _odd(max(3, int(round(PHASE_SLIP_WINDOW_CYCLES * period))))
+    effective_cycles = short_window / float(period)
+    threshold = PHASE_SLIP_MIN_CYCLES / effective_cycles      # relative rate deviation
+    evaluated = slips = events = segments = 0
+    for start, end in _true_runs(np.isfinite(component)):
+        v = component[start:end + 1]
+        if v.size < max(8, 3 * period):
             continue
-        a = i
-        while i < n and not np.isfinite(filled[i]):
-            i += 1
-        if a > 0 and i < n and i - a <= int(np.ceil(0.02 * fs)):
-            for k in range(a, i):
-                filled[k] = filled[a - 1] + (filled[i] - filled[a - 1]) * (k - a + 1) / (i - a + 1)
-    start = 0
-    while start < n and np.isfinite(nominal) and nominal > 0:
-        while start < n and not np.isfinite(filled[start]):
-            start += 1
-        end = start
-        while end < n and np.isfinite(filled[end]):
-            end += 1
-        if end - start >= max(8, int(np.ceil(3 * fs / nominal))):
-            v = filled[start:end].copy()
-            idx = np.arange(v.size) - (v.size - 1) / 2
-            avg = v.mean()
-            den = np.sum(idx ** 2)
-            slope = np.sum(idx * (v - avg)) / den if den else 0.0
-            v = v - (avg + slope * idx)
-            z = _analytic_signal(v, fs)
-            phase = np.unwrap(np.angle(z))
-            env = np.abs(z)
-            min_env = max(1.0, 0.2 * np.median(env))
-            edge = max(2, int(np.ceil(fs * max(0.20, 1.5 / nominal))))
-            hw = max(1, int(round(fs / (2 * nominal))))
-            tt = times[start:end]
-            ref = np.interp(tt, rate_t, rates)
-            expected = np.concatenate([[0.0], np.cumsum(np.pi * (ref[:-1] + ref[1:]) / fs)])
-            for k in range(edge + hw, v.size - edge - hw):
-                a, b = k - hw, k + hw
-                if (not np.isfinite(raw[start + k]) or tt[a] < rate_t[0] or tt[b] > rate_t[-1]
-                        or env[k] < min_env):
-                    continue
-                resid = phase[b] - phase[a] - (expected[b] - expected[a])
-                if not np.isfinite(resid):
-                    continue
-                evaluated += 1
-                if abs(resid) > thr:
-                    slips += 1
-            segments += 1
-        start = max(end, start + 1)
-    frac = slips / evaluated if evaluated >= 8 else np.nan
-    return {"index": float(np.clip(100 * (1 - frac / 0.20), 0, 100)) if np.isfinite(frac) else np.nan,
-            "slip_fraction": frac, "evaluated_samples": evaluated, "segments": segments}
+        z = _analytic_signal(v - v.mean(), fs)
+        phase = np.unwrap(np.angle(z))
+        env = np.abs(z)
+        inst = np.gradient(phase) * fs / (2.0 * np.pi)
+        short = _centred_mean(inst, short_window)
+        per = _centred_mean(inst, _odd(period))
+        ref = _rolling_median(per, _odd(5 * period))
+        dev = np.abs(short - ref)
+        dev[dev < PHASE_SLIP_LOCALISATION_RATIO * np.abs(per - ref)] = 0.0
+        rel = dev / np.maximum(np.abs(ref), 1e-6)
+        use = np.zeros(v.size, dtype=bool)
+        edge = period                      # analytic-signal ends of the segment
+        use[edge:v.size - edge] = True
+        use &= env >= max(1.0, 0.2 * np.median(env))
+        if not use.any():
+            continue
+        slip = use & (rel > threshold)
+        evaluated += int(use.sum())
+        slips += int(slip.sum())
+        events += len(_true_runs(slip))
+        segments += 1
+    out.update({"evaluated_samples": evaluated, "segments": segments, "slip_count": events})
+    if evaluated < 8:
+        return out
+    frac = slips / evaluated
+    out.update({"index": float(np.clip(100.0 * (1.0 - frac / PHASE_SLIP_FRACTION_CAP), 0.0, 100.0)),
+                "slip_fraction": float(frac)})
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -403,6 +534,13 @@ def phase_continuity(raw, fs, cycles, times) -> Dict:
 # ---------------------------------------------------------------------------
 
 def rolling_consistency(cycles) -> float:
+    """100 - mean instability of 0.5 s windows of complete cycles.
+
+    2.2.0: the change of the window mean is taken against the window 0.10 s
+    earlier, computed for every window; a window is used only when it and
+    the earlier one hold at least three cycles, so all four terms are always
+    present (the first window used to be scored on its CVs alone).
+    """
     if len(cycles) < 5:
         return np.nan
     centers = np.array([c["center_time_s"] for c in cycles], dtype=float)
@@ -414,36 +552,106 @@ def rolling_consistency(cycles) -> float:
     t0, t1 = vc.min(), vc.max()
     if not t1 > t0:
         return np.nan
-    W, S = 0.50, 0.10
+    W, S, LAG = 0.50, 0.10, 0.10
     wins = []
     c = t0 + 0.5 * W
     while c <= t1 - 0.5 * W + 1e-9:
         wins.append(c)
         c += S
     if not wins:
-        wins = [0.5 * (t0 + t1)]
-    rm, rc, em, ec = [], [], [], []
-    for c in wins:
-        ind = np.flatnonzero((centers >= c - 0.5 * W) & (centers <= c + 0.5 * W))
-        n_exp = max(1, ind.size)
+        return np.nan
+
+    def stats(center):
+        ind = np.flatnonzero((centers >= center - 0.5 * W) & (centers <= center + 0.5 * W))
         ok = ind[np.isfinite(rates[ind]) & np.isfinite(exts[ind])]
-        if ok.size < max(3, int(np.ceil(0.5 * n_exp))):
-            rm.append(np.nan); rc.append(np.nan); em.append(np.nan); ec.append(np.nan)
-            continue
-        rm.append(_mean(rates[ok])); rc.append(cv_percent(rates[ok]))
-        em.append(_mean(exts[ok])); ec.append(cv_percent(exts[ok]))
+        if ok.size < 3:
+            return None
+        return _mean(rates[ok]), cv_percent(rates[ok]), _mean(exts[ok]), cv_percent(exts[ok])
+
     inst = []
-    for i in range(len(rm)):
-        rd = abs(rm[i] - rm[i - 1]) / abs(rm[i]) if i and np.isfinite(rm[i]) and np.isfinite(rm[i - 1]) and abs(rm[i]) > 1e-12 else np.nan
-        ed = abs(em[i] - em[i - 1]) / abs(em[i]) if i and np.isfinite(em[i]) and np.isfinite(em[i - 1]) and abs(em[i]) > 1e-12 else np.nan
-        terms = [np.clip(rc[i] / 20, 0, 1) * 100 if np.isfinite(rc[i]) else np.nan,
-                 np.clip(ec[i] / 35, 0, 1) * 100 if np.isfinite(ec[i]) else np.nan,
-                 np.clip(rd / 0.30, 0, 1) * 100 if np.isfinite(rd) else np.nan,
-                 np.clip(ed / 0.40, 0, 1) * 100 if np.isfinite(ed) else np.nan]
-        s = weighted_mean(terms, [0.35, 0.35, 0.15, 0.15])
+    for c in wins:
+        now, before = stats(c), stats(c - LAG)
+        if now is None or before is None or abs(now[0]) < 1e-12 or abs(now[2]) < 1e-12:
+            continue
+        rd = abs(now[0] - before[0]) / abs(now[0])
+        ed = abs(now[2] - before[2]) / abs(now[2])
+        terms = [np.clip(now[1] / 20, 0, 1) * 100, np.clip(now[3] / 35, 0, 1) * 100,
+                 np.clip(rd / 0.30, 0, 1) * 100, np.clip(ed / 0.40, 0, 1) * 100]
+        s = strict_weighted_mean(terms, [0.35, 0.35, 0.15, 0.15])
         if np.isfinite(s):
-            inst.append(float(np.clip(s, 0, 100)))
+            inst.append(s)
     return float(100 - np.mean(inst)) if inst else np.nan
+
+
+# ---------------------------------------------------------------------------
+# One region
+# ---------------------------------------------------------------------------
+
+def _component_half_extent(component, fs) -> float:
+    """90th percentile of the envelope of the vibrato component (cents)."""
+    component = np.asarray(component, dtype=float)
+    ok = np.isfinite(component)
+    if ok.sum() < 8:
+        return np.nan
+    env = np.abs(_analytic_signal(_interpolate_nans(component), fs))
+    return float(np.percentile(env[ok], 90))
+
+
+def score_region(cycles: Sequence[Dict], times, cents, fs: float, a: float, b: float) -> Dict[str, object]:
+    """Components and index of one region [a, b] (times in seconds)."""
+    out = {"core": np.nan, "dyn": np.nan, "nonlin": np.nan, "phase": np.nan, "roll": np.nan,
+           "sampen_observed": np.nan, "sampen_reference": np.nan, "sampen_excess": np.nan,
+           "fragmentation": np.nan, "phase_slip_count": 0, "cycles": len(cycles),
+           "component_half_extent": np.nan, "vibrato_detected": False, "note": ""}
+    scope = (times >= a) & (times <= b)
+    finite_scope = scope & np.isfinite(cents)
+    if finite_scope.sum() < 5:
+        out["note"] = "no voiced frames"
+        return out
+    tt = times[scope]
+    raw = cents[scope]
+    full_component = region_vibrato_component(raw, fs, 3.0, 9.0)
+    half_extent = _component_half_extent(full_component, fs)
+    out["component_half_extent"] = half_extent
+    if not (len(cycles) >= 1 and np.isfinite(half_extent) and half_extent >= MIN_VIBRATO_HALF_EXTENT_CENTS):
+        out["note"] = (f"no vibrato detected: vibrato component of {half_extent:.1f} cents half-extent, "
+                       f"{len(cycles)} complete cycles")
+        return out
+    out["vibrato_detected"] = True
+    if len(cycles) < MIN_CYCLES:
+        out["note"] = f"not available: {len(cycles)} complete cycles, {MIN_CYCLES} are needed"
+        return out
+
+    rate = _median([c["rate_hz"] for c in cycles])
+    period = max(1, int(round(fs / rate)))
+    component = _trim_edges(full_component, period)
+    phase_component = _trim_edges(region_vibrato_component(raw, fs, *PHASE_BAND_HZ), period)
+
+    st = stable_cycle_subset(cycles)
+    stable = [cycles[i] for i in st["stable_idx"]] if len(st["stable_idx"]) >= 4 else list(cycles)
+    cvr = cv_percent([c["rate_hz"] for c in stable])
+    cve = cv_percent([c["half_extent_cents"] for c in stable])
+    frag = st["fragmentation"]
+    dyn = strict_weighted_mean([inverse_score(cvr, 20), inverse_score(cve, 35), inverse_score(frag, 100)],
+                               [0.40, 0.35, 0.25])
+    ent = calibrated_entropy(component, fs, cycles, tt, raw)
+    nonlin = strict_weighted_mean(
+        [inverse_score(ent["excess"], SAMPEN_EXCESS_CAP), inverse_score(cvr, 25), inverse_score(cve, 50),
+         inverse_score(same_anchor_perturbation_percent(stable, "rate_hz"), 20),
+         inverse_score(same_anchor_perturbation_percent(stable, "half_extent_cents"), 50)],
+        [0.35, 0.20, 0.15, 0.15, 0.15])
+    ph = phase_continuity(phase_component, fs, cycles)
+    roll = rolling_consistency(cycles)
+    core = strict_weighted_mean([dyn, nonlin, ph["index"], roll], CORE_WEIGHTS)
+    missing = [name for name, v in (("dynamic stability", dyn), ("nonlinear regularity", nonlin),
+                                    ("phase continuity", ph["index"]), ("rolling consistency", roll))
+               if not np.isfinite(v)]
+    out.update({"core": core, "dyn": dyn, "nonlin": nonlin, "phase": ph["index"], "roll": roll,
+                "sampen_observed": ent["observed"], "sampen_reference": ent["reference"],
+                "sampen_excess": ent["excess"], "fragmentation": frag,
+                "phase_slip_count": int(ph["slip_count"]),
+                "note": ("not available, missing: " + ", ".join(missing)) if missing else ""})
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -452,64 +660,79 @@ def rolling_consistency(cycles) -> float:
 
 def compute_web_corefm(full_cycles: Sequence[Dict], times, f0_hz,
                        regions: Optional[Sequence[Tuple[float, float]]] = None) -> Dict[str, object]:
-    """Web 0.9.9 Core FM from complete-cycle windows and the native F0 track.
+    """Cycle-based Core FM from complete-cycle windows and the native F0 track.
 
     full_cycles : output of cycle_model.full_cycle_measurements.
     times, f0_hz : native tracker frames (unvoiced as NaN or <= 0).
-    regions : analysed regions; samples outside them do not enter SampEn or
-        phase continuity (they still give filter context).
+    regions : analysed regions (default: the whole track).  From 2.2.0 each
+        region is scored on its own, from the cycles whose centre lies in it
+        and the frames inside it; the regions that have an index are
+        combined with their durations as weights.
+
+    The index is NaN, with the reason in CoreFM_Web099_Note, when no region
+    can be scored: label "no vibrato detected" when the vibrato component of
+    every region stays below 10 cents of half-extent (or has no complete
+    cycle), "not available" when a region has fewer than four cycles or a
+    component cannot be computed.
     """
     out = {"CoreFM_Web099": np.nan, "CoreFM_Web099_Label": "not available",
            "CoreFM_Web099_DynamicStability": np.nan, "CoreFM_Web099_NonlinearRegularity": np.nan,
            "CoreFM_Web099_PhaseContinuity": np.nan, "CoreFM_Web099_RollingConsistency": np.nan,
            "CoreFM_Web099_SampEn_Observed": np.nan, "CoreFM_Web099_SampEn_Reference": np.nan,
            "CoreFM_Web099_SampEn_Excess": np.nan, "CoreFM_Web099_Fragmentation": np.nan,
-           "CoreFM_Web099_Cycles": 0}
+           "CoreFM_Web099_Cycles": 0, "CoreFM_Web099_PhaseSlipCount": 0,
+           "CoreFM_Web099_RegionsTotal": 0, "CoreFM_Web099_RegionsScored": 0,
+           "CoreFM_Web099_Note": "", "CoreFM_Web099_DefinitionsVersion": DEFINITIONS_VERSION}
     cycles = [c for c in full_cycles
               if 2.0 <= c.get("rate_hz", np.nan) <= 15.0 and c.get("shape_support_fraction", 0) >= 0.90]
     cycles.sort(key=lambda c: c["start_time_s"])
-    out["CoreFM_Web099_Cycles"] = len(cycles)
-    if len(cycles) < 4:
-        return out
     times = np.asarray(times, dtype=float)
     f0 = np.asarray(f0_hz, dtype=float)
     f0 = np.where(np.isfinite(f0) & (f0 > 0), f0, np.nan)
     d = np.diff(times)
     d = d[np.isfinite(d) & (d > 0)]
     if d.size == 0 or not np.any(np.isfinite(f0)):
+        out["CoreFM_Web099_Note"] = "no voiced frames"
         return out
     fs = 1.0 / float(np.median(d))
     cents = 1200.0 * np.log2(f0 / np.nanmedian(f0))
-    component = moving_average_nan(bandpass_vibrato_contour(cents, fs, 3.0, 9.0), 3)
-    regions = list(regions or [(times[0], times[-1])])
-    scope = np.zeros(times.size, dtype=bool)
-    for a, b in regions:
-        scope |= (times >= a) & (times <= b)
-    comp_s = np.where(scope, component, np.nan)
-    raw_s = np.where(scope, cents, np.nan)
+    regions = [(float(a), float(b)) for a, b in (regions or [(times[0], times[-1])])]
+    out["CoreFM_Web099_RegionsTotal"] = len(regions)
 
-    st = stable_cycle_subset(cycles)
-    stable = [cycles[i] for i in st["stable_idx"]] if len(st["stable_idx"]) >= 4 else cycles
-    s_rates = [c["rate_hz"] for c in stable]
-    s_exts = [c["half_extent_cents"] for c in stable]
-    cvr, cve = cv_percent(s_rates), cv_percent(s_exts)
-    frag = st["fragmentation"]
-    dyn = weighted_mean([inverse_score(cvr, 20), inverse_score(cve, 35), inverse_score(frag, 100)],
-                        [0.40, 0.35, 0.25])
-    ent = calibrated_entropy(comp_s, fs, cycles, times, raw_s)
-    se = ent["excess"]
-    sampen_score = inverse_score(se, SAMPEN_EXCESS_CAP) if np.isfinite(se) else np.nan
-    nonlin = weighted_mean([sampen_score, inverse_score(cvr, 25), inverse_score(cve, 50),
-                            inverse_score(local_perturbation_percent(s_rates), 20),
-                            inverse_score(local_perturbation_percent(s_exts), 50)],
-                           [0.35, 0.20, 0.15, 0.15, 0.15])
-    ph = phase_continuity(raw_s, fs, cycles, times)
-    roll = rolling_consistency(cycles)
-    core = weighted_mean([dyn, nonlin, ph["index"], roll], CORE_WEIGHTS)
+    parts = []
+    for a, b in regions:
+        in_region = [c for c in cycles if a <= c.get("center_time_s", 0.5 * (c["start_time_s"] + c["end_time_s"])) <= b]
+        part = score_region(in_region, times, cents, fs, a, b)
+        part["duration"] = max(0.0, min(b, float(times[-1])) - max(a, float(times[0])))
+        parts.append(part)
+    out["CoreFM_Web099_Cycles"] = int(sum(p["cycles"] for p in parts))
+
+    scored = [p for p in parts if np.isfinite(p["core"]) and p["duration"] > 0]
+    detected = any(p["vibrato_detected"] for p in parts)
+    notes = [f"region {i}: {p['note']}" for i, p in enumerate(parts, start=1) if p["note"]]
+    if len(parts) > 1:
+        notes.insert(0, f"{len(scored)} of {len(parts)} regions scored and combined by duration")
+    out["CoreFM_Web099_Note"] = "; ".join(notes)
+    if not scored:
+        out["CoreFM_Web099_Label"] = label_core_fm(np.nan, detected)
+        return out
+
+    w = np.array([p["duration"] for p in scored], dtype=float)
+
+    def combine(key):
+        v = np.array([p[key] for p in scored], dtype=float)
+        ok = np.isfinite(v)
+        return float(np.sum(v[ok] * w[ok]) / np.sum(w[ok])) if ok.any() else np.nan
+
+    dyn, nonlin, phase, roll = combine("dyn"), combine("nonlin"), combine("phase"), combine("roll")
+    core = strict_weighted_mean([dyn, nonlin, phase, roll], CORE_WEIGHTS)
     out.update({"CoreFM_Web099": core, "CoreFM_Web099_Label": label_core_fm(core),
                 "CoreFM_Web099_DynamicStability": dyn, "CoreFM_Web099_NonlinearRegularity": nonlin,
-                "CoreFM_Web099_PhaseContinuity": ph["index"], "CoreFM_Web099_RollingConsistency": roll,
-                "CoreFM_Web099_SampEn_Observed": ent["observed"],
-                "CoreFM_Web099_SampEn_Reference": ent["reference"],
-                "CoreFM_Web099_SampEn_Excess": se, "CoreFM_Web099_Fragmentation": frag})
+                "CoreFM_Web099_PhaseContinuity": phase, "CoreFM_Web099_RollingConsistency": roll,
+                "CoreFM_Web099_SampEn_Observed": combine("sampen_observed"),
+                "CoreFM_Web099_SampEn_Reference": combine("sampen_reference"),
+                "CoreFM_Web099_SampEn_Excess": combine("sampen_excess"),
+                "CoreFM_Web099_Fragmentation": combine("fragmentation"),
+                "CoreFM_Web099_PhaseSlipCount": int(sum(p["phase_slip_count"] for p in scored)),
+                "CoreFM_Web099_RegionsScored": len(scored)})
     return out

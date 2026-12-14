@@ -42,10 +42,11 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.colors import LinearSegmentedColormap, ListedColormap
+from matplotlib.ticker import MaxNLocator
 from matplotlib.patches import FancyBboxPatch
 
-from scipy.interpolate import interp1d, PchipInterpolator
+from scipy.interpolate import interp1d, PchipInterpolator, CubicSpline
 from scipy.signal import butter, filtfilt, find_peaks
 
 from utils import make_uniform_time_grid, refine_extremum_parabolic, interpolate_local_quadratic
@@ -82,6 +83,24 @@ REGULARITY_DEFAULTS: Dict[str, float] = {
     # Plotting
     "plot_phase_projection_dims": 2,   # 2D projection for the main figure
 }
+
+# ---------------------------------------------------------------------
+# 2.2.0 definitions of the nonlinear layer
+# ---------------------------------------------------------------------
+# SampEn and the recurrence analysis are computed on a period-normalised
+# series: the low-passed contour is resampled at a fixed number of points
+# per mean vibrato period and its one-period running mean is subtracted.
+# The values therefore do not depend on the sampling rate of the contour,
+# on the vibrato rate or on slow pitch drift.
+NONLINEAR_POINTS_PER_PERIOD = 16
+EPSILON_FLOOR = 0.02                # smallest recurrence threshold (SD units)
+EMBEDDING_DELAY_PERIODS = 0.25      # embedding delay = one quarter period
+RQA_LINE_CAP_PERIODS = 4.0          # diagonal lines are counted up to this length
+INDEX_LINE_SATURATION_PERIODS = 1.0 # L at which the L term of the index is 1
+MIN_CYCLES_FOR_NONLINEAR = 3        # cycles needed to define the vibrato period
+MIN_CYCLES_FOR_INDEX = 5            # below this no index and no label are reported
+MAX_BRIDGED_GAP_S = 0.03            # longer holes in the F0 track split the contour
+MAX_NONLINEAR_POINTS = 3000         # memory bound of the recurrence matrix
 
 
 # ---------------------------------------------------------------------
@@ -133,6 +152,14 @@ class RegularityResult:
     regularity_label: str
     reliability_label: str
     notes: List[str]
+
+    # 2.2.0 additions (definitions of the nonlinear layer)
+    vibrato_period_s: float = np.nan
+    points_per_period: int = 0
+    embedding_delay_points: int = 0
+    theiler_window_points: int = 0
+    line_cap_periods: float = np.nan
+    num_segments: int = 1
 
 
 # ---------------------------------------------------------------------
@@ -389,6 +416,7 @@ def detect_local_vibrato_cycles(
             "cycle_times_s": np.array([], dtype=float),
             "cycle_rates_hz": np.array([], dtype=float),
             "cycle_extents_cents": np.array([], dtype=float),
+            "cycle_adjacent_to_previous": np.array([], dtype=bool),
         }
 
     # Operate on the valid samples only
@@ -411,9 +439,12 @@ def detect_local_vibrato_cycles(
             "cycle_times_s": np.array([], dtype=float),
             "cycle_rates_hz": np.array([], dtype=float),
             "cycle_extents_cents": np.array([], dtype=float),
+            "cycle_adjacent_to_previous": np.array([], dtype=bool),
         }
 
     cycle_peak_indices: List[int] = []
+    cycle_adjacent: List[bool] = []
+    last_end_peak = -1
     cycle_trough_indices: List[int] = []
     cycle_times_s: List[float] = []
     cycle_rates_hz: List[float] = []
@@ -461,6 +492,10 @@ def detect_local_vibrato_cycles(
         if extent_cents < (min_extent_cents / 2.0):
             continue
 
+        # A cycle is the neighbour of the previous accepted cycle only when it
+        # starts at the peak where that one ended (no rejected cycle between).
+        cycle_adjacent.append(bool(p1 == last_end_peak))
+        last_end_peak = p2
         cycle_peak_indices.append(p1)
         cycle_trough_indices.append(tr)
         cycle_times_s.append(period_s)
@@ -475,46 +510,47 @@ def detect_local_vibrato_cycles(
         "cycle_times_s": np.asarray(cycle_times_s, dtype=float),
         "cycle_rates_hz": np.asarray(cycle_rates_hz, dtype=float),
         "cycle_extents_cents": np.asarray(cycle_extents_cents, dtype=float),
+        "cycle_adjacent_to_previous": np.asarray(cycle_adjacent, dtype=bool),
     }
 
 
-def compute_vibrato_jitter_local(periods_s: np.ndarray) -> float:
-    """
-    Compute local vibrato jitter as the mean absolute cycle-to-cycle
-    period difference divided by the mean period, in percent.
-
-    This follows the same spirit as the local jitter logic discussed in the
-    Acosta / Daffern framework.
-    """
-    periods_s = _as_float_array(periods_s)
-    periods_s = periods_s[np.isfinite(periods_s) & (periods_s > 0)]
-    if periods_s.size < 2:
+def _local_perturbation_percent(values: np.ndarray, adjacent: Optional[np.ndarray]) -> float:
+    """100 x mean |x[i] - x[i-1]| / mean x over neighbouring cycles only."""
+    x = _as_float_array(values)
+    ok = np.isfinite(x) & (x > 0)
+    if np.sum(ok) < 2:
         return np.nan
-
-    diffs = np.abs(np.diff(periods_s))
-    mean_period = np.mean(periods_s)
-    if mean_period <= 0:
+    pair = ok[1:] & ok[:-1]
+    if adjacent is not None:
+        adj = np.asarray(adjacent, dtype=bool)
+        if adj.size == x.size:
+            pair &= adj[1:]
+    if not np.any(pair):
         return np.nan
+    mean_val = float(np.mean(x[ok]))
+    if mean_val <= 0:
+        return np.nan
+    return float(np.mean(np.abs(np.diff(x))[pair]) / mean_val * 100.0)
 
-    return float(np.mean(diffs) / mean_period * 100.0)
 
-
-def compute_vibrato_shimmer_local(extents_cents: np.ndarray) -> float:
+def compute_vibrato_jitter_local(periods_s: np.ndarray, adjacent: Optional[np.ndarray] = None) -> float:
     """
-    Compute local vibrato shimmer as the mean absolute cycle-to-cycle
-    extent difference divided by the mean extent, in percent.
+    Local vibrato jitter: mean absolute difference between the periods of
+    neighbouring cycles divided by the mean period, in percent.
+
+    ``adjacent[i]`` (optional, from ``detect_local_vibrato_cycles``) tells
+    whether cycle i directly follows cycle i - 1. Cycles separated by a
+    rejected cycle, an F0 gap or a segment boundary are not differenced.
     """
-    extents_cents = _as_float_array(extents_cents)
-    extents_cents = extents_cents[np.isfinite(extents_cents) & (extents_cents > 0)]
-    if extents_cents.size < 2:
-        return np.nan
+    return _local_perturbation_percent(periods_s, adjacent)
 
-    diffs = np.abs(np.diff(extents_cents))
-    mean_extent = np.mean(extents_cents)
-    if mean_extent <= 0:
-        return np.nan
 
-    return float(np.mean(diffs) / mean_extent * 100.0)
+def compute_vibrato_shimmer_local(extents_cents: np.ndarray, adjacent: Optional[np.ndarray] = None) -> float:
+    """
+    Local vibrato shimmer: mean absolute difference between the half-extents
+    of neighbouring cycles divided by the mean half-extent, in percent.
+    """
+    return _local_perturbation_percent(extents_cents, adjacent)
 
 
 def compute_cv_from_series(series: np.ndarray) -> float:
@@ -550,6 +586,10 @@ def sample_entropy_acosta(
     - this function is intended to more closely reflect the literature
       settings described in the papers
 
+    The value depends on how many samples the series has per vibrato cycle.
+    ``analyze_vibrato_regularity`` therefore calls it on a series resampled
+    to a fixed number of points per vibrato period (2.2.0).
+
     Parameters
     ----------
     x : np.ndarray
@@ -579,6 +619,20 @@ def sample_entropy_acosta(
             return np.nan
         x = (x - np.mean(x)) / sd
 
+    templates = np.array([x[i:i + m + 1] for i in range(len(x) - m)], dtype=float)
+    return _sample_entropy_from_templates(templates, m, r, distance)
+
+
+def _sample_entropy_from_templates(templates: np.ndarray, m: int, r: float, distance: str = "chebyshev") -> float:
+    """SampEn = -ln(A / B) from rows of m + 1 consecutive values.
+
+    Richman & Moorman (2000): the same templates are used for lengths m
+    (first m values of each row) and m + 1; self-matches are excluded.
+    """
+    templates = np.asarray(templates, dtype=float)
+    if templates.ndim != 2 or templates.shape[0] < 2:
+        return np.nan
+
     if distance == "euclidean":
         def dist(a, b):
             return np.sqrt(np.sum((a - b) ** 2, axis=1))
@@ -586,33 +640,36 @@ def sample_entropy_acosta(
         def dist(a, b):
             return np.sum(np.abs(a - b), axis=1)
     else:
-        # Chebyshev
         def dist(a, b):
             return np.max(np.abs(a - b), axis=1)
 
-    def _phi(m_len: int) -> float:
-        # Richman & Moorman (2000): the same N - m templates are used for
-        # lengths m and m + 1 (VibratoScope 2.1.0; previously N - m_len + 1).
-        patterns = np.array([x[i:i + m_len] for i in range(len(x) - m)], dtype=float)
-        n_patterns = patterns.shape[0]
-        if n_patterns < 2:
-            return 0.0
+    count_m = 0
+    count_m1 = 0
+    short = templates[:, :m]
+    for i in range(templates.shape[0] - 1):
+        count_m += int(np.sum(dist(short[i + 1:], short[i]) <= r))
+        count_m1 += int(np.sum(dist(templates[i + 1:], templates[i]) <= r))
 
-        count = 0
-        for i in range(n_patterns):
-            d = dist(patterns, patterns[i])
-            count += np.sum(d <= r) - 1  # exclude self-match
-
-        denom = n_patterns * (n_patterns - 1)
-        return count / denom if denom > 0 else 0.0
-
-    phi_m = _phi(m)
-    phi_m1 = _phi(m + 1)
-
-    if phi_m <= 0 or phi_m1 <= 0:
+    if count_m <= 0 or count_m1 <= 0:
         return np.inf
+    return float(-np.log(count_m1 / count_m)) + 0.0
 
-    return float(-np.log(phi_m1 / phi_m))
+
+def sample_entropy_segments(segments: List[np.ndarray], m: int = 3, r: float = 0.1,
+                            distance: str = "chebyshev") -> float:
+    """SampEn pooled over several contiguous series (already normalised).
+
+    Templates are formed inside each series, so no template spans a gap;
+    matches are counted over all templates.
+    """
+    rows = []
+    for seg in segments:
+        x = _as_float_array(seg)
+        x = x[np.isfinite(x)]
+        rows.extend(x[i:i + m + 1] for i in range(len(x) - m))
+    if len(rows) < 2:
+        return np.nan
+    return _sample_entropy_from_templates(np.asarray(rows, dtype=float), m, r, distance)
 
 
 # ---------------------------------------------------------------------
@@ -651,22 +708,47 @@ def pairwise_distances(X: np.ndarray, metric: str = "euclidean") -> np.ndarray:
     if X.ndim != 2 or X.shape[0] == 0:
         return np.empty((0, 0), dtype=float)
 
-    diff = X[:, None, :] - X[None, :, :]
-
     metric = str(metric).strip().lower()
-    if metric == "chebyshev":
-        D = np.max(np.abs(diff), axis=2)
-    elif metric == "manhattan":
-        D = np.sum(np.abs(diff), axis=2)
-    else:
-        D = np.sqrt(np.sum(diff ** 2, axis=2))
-
+    D = np.zeros((X.shape[0], X.shape[0]), dtype=float)
+    for k in range(X.shape[1]):
+        diff = np.abs(X[:, k][:, None] - X[:, k][None, :])
+        if metric == "chebyshev":
+            np.maximum(D, diff, out=D)
+        elif metric == "manhattan":
+            D += diff
+        else:
+            D += diff ** 2
+    if metric not in ("chebyshev", "manhattan"):
+        np.sqrt(D, out=D)
     return D
 
 
-def recurrence_rate_from_matrix(R: np.ndarray, exclude_diagonal: bool = True) -> float:
+def _outside_theiler_band(n: int, theiler_window: int,
+                          segment_starts: Optional[np.ndarray] = None) -> np.ndarray:
+    """Boolean n x n mask of the pairs (i, j) that may recur.
+
+    |i - j| > theiler_window (never the diagonal) and, when the vectors come
+    from several separately embedded segments, both in the same segment:
+    the time between two segments is unknown, so a pair across segments has
+    no lag and cannot form a diagonal line.
     """
-    Compute recurrence rate from a boolean recurrence matrix.
+    idx = np.arange(n, dtype=np.int32)
+    mask = np.abs(idx[:, None] - idx[None, :]) > max(0, int(theiler_window))
+    if segment_starts is not None:
+        st = np.asarray(segment_starts, dtype=int)
+        st = st[(st > 0) & (st < n)]
+        if st.size:
+            seg = np.searchsorted(st, idx, side="right")
+            mask &= seg[:, None] == seg[None, :]
+    return mask
+
+
+def recurrence_rate_from_matrix(R: np.ndarray, exclude_diagonal: bool = True, theiler_window: int = 0,
+                                segment_starts: Optional[np.ndarray] = None) -> float:
+    """
+    Recurrence rate of a boolean recurrence matrix: recurrent pairs divided
+    by the pairs that may recur (|i - j| > theiler_window when the diagonal
+    is excluded).
     """
     if R.size == 0:
         return np.nan
@@ -677,7 +759,7 @@ def recurrence_rate_from_matrix(R: np.ndarray, exclude_diagonal: bool = True) ->
         return np.nan
 
     if exclude_diagonal:
-        mask = ~np.eye(n, dtype=bool)
+        mask = _outside_theiler_band(n, theiler_window, segment_starts)
         denom = np.sum(mask)
         if denom == 0:
             return np.nan
@@ -691,17 +773,28 @@ def adaptive_recurrence_matrix(
     target_rr: float = 0.05,
     epsilon_step: float = 0.05,
     metric: str = "euclidean",
+    theiler_window: int = 0,
+    segment_starts: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, float, float]:
     """
-    Build a recurrence matrix using an adaptive epsilon chosen to
-    approximate a target recurrence rate.
+    Recurrence matrix whose recurrence rate equals the target.
 
-    Strategy
-    --------
-    1. Compute pairwise distances in the embedded space.
-    2. Search epsilon in fixed steps.
-    3. Select the epsilon whose off-diagonal recurrence rate is
-       closest to the target.
+    2.2.0: epsilon is the ``target_rr`` quantile of the distances between
+    all pairs outside the Theiler window (|i - j| > theiler_window), so the
+    achieved recurrence rate equals the target. Epsilon is never smaller
+    than ``EPSILON_FLOOR`` (0.02 for a z-scored series): for a strictly
+    periodic signal the exact repetitions alone exceed the target rate. Until 2.1.1
+    epsilon was searched on a grid of step ``epsilon_step``; the achieved
+    rate then ranged from 0.03 to 0.06 and DET fell to 0.85 for a perfect
+    sinusoid whose period was commensurate with the grid. ``epsilon_step``
+    is kept in the signature for compatibility and is not used.
+
+    Pairs inside the Theiler window are neighbours in time (the trajectory
+    passing through its own vicinity), not recurrences; they are excluded
+    from the matrix, from the recurrence rate and from DET / L. So are
+    pairs of vectors from different segments (``segment_starts``: index of
+    the first vector of each separately embedded segment). The main
+    diagonal is set True (line of identity) for display only.
 
     Returns
     -------
@@ -710,44 +803,73 @@ def adaptive_recurrence_matrix(
     epsilon : float
         Selected threshold.
     rr : float
-        Achieved recurrence rate.
+        Achieved recurrence rate (pairs outside the Theiler window).
     """
     if embedded.size == 0 or embedded.shape[0] < 2:
         return np.empty((0, 0), dtype=bool), np.nan, np.nan
 
     D = pairwise_distances(embedded, metric=metric)
     n = D.shape[0]
-
-    mask_offdiag = ~np.eye(n, dtype=bool)
-    D_offdiag = D[mask_offdiag]
-    if D_offdiag.size == 0:
+    allowed = _outside_theiler_band(n, theiler_window, segment_starts)
+    values = D[allowed]
+    if values.size == 0:
         return np.empty((0, 0), dtype=bool), np.nan, np.nan
 
-    max_dist = float(np.nanmax(D_offdiag))
+    max_dist = float(np.nanmax(values))
     if not np.isfinite(max_dist) or max_dist <= 0:
         return np.zeros_like(D, dtype=bool), 0.0, 0.0
 
-    eps_values = np.arange(epsilon_step, max_dist + epsilon_step, epsilon_step)
-    if eps_values.size == 0:
-        eps_values = np.array([epsilon_step], dtype=float)
+    target = float(np.clip(target_rr, 0.0, 1.0))
+    epsilon = float(np.quantile(values, target))
+    # A strictly periodic signal repeats its states exactly: more than the
+    # target fraction of the distances are zero up to the interpolation
+    # error (about 1e-3 SD). The quantile then falls among those rounding
+    # errors and would split the repeated states at random. The threshold is
+    # therefore never taken below EPSILON_FLOOR; for such a signal all exact
+    # repetitions recur and the achieved rate exceeds the target.
+    epsilon = max(epsilon, EPSILON_FLOOR)
+    R = (D <= epsilon) & allowed
+    rr = float(np.sum(R) / values.size)
+    np.fill_diagonal(R, True)
+    return R, epsilon, rr
 
-    best_eps = eps_values[0]
-    best_rr = np.nan
-    best_diff = np.inf
 
-    for eps in eps_values:
-        R_test = D <= eps
-        rr_test = recurrence_rate_from_matrix(R_test, exclude_diagonal=True)
-        if not np.isfinite(rr_test):
+def _diagonal_lines(R: np.ndarray, lmin: int = 2, theiler_window: int = 0,
+                    segment_starts: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """Diagonal lines of the upper triangle outside the Theiler window.
+
+    Returns (lengths, censored). A line is censored when its true length is
+    unknown because it reaches the border of the matrix or a boundary
+    between two separately embedded segments. Lines never continue across
+    such a boundary.
+    """
+    R = np.asarray(R, dtype=bool)
+    n = R.shape[0]
+    is_start = np.zeros(n + 1, dtype=bool)
+    if segment_starts is not None:
+        st = np.asarray(segment_starts, dtype=int)
+        is_start[st[(st > 0) & (st < n)]] = True
+    lengths: List[int] = []
+    censored: List[bool] = []
+    for k in range(max(1, int(theiler_window) + 1), n):
+        d = np.diag(R, k=k)
+        m = d.size
+        if m == 0 or not d.any():
             continue
-        diff = abs(rr_test - target_rr)
-        if diff < best_diff:
-            best_diff = diff
-            best_eps = float(eps)
-            best_rr = float(rr_test)
-
-    R = D <= best_eps
-    return R.astype(bool), best_eps, best_rr
+        # brk[i]: element i cannot continue the line of element i - 1
+        brk = is_start[:m] | is_start[k:k + m]
+        brk[0] = True
+        prev = np.concatenate([[False], d[:-1]])
+        nxt_break = np.concatenate([brk[1:], [True]])
+        nxt = np.concatenate([d[1:], [False]])
+        starts = np.flatnonzero(d & (~prev | brk))
+        ends = np.flatnonzero(d & (~nxt | nxt_break))
+        ln = ends - starts + 1
+        cens = brk[starts] | nxt_break[ends]
+        keep = ln >= lmin
+        lengths.extend(ln[keep].tolist())
+        censored.extend(cens[keep].tolist())
+    return np.asarray(lengths, dtype=int), np.asarray(censored, dtype=bool)
 
 
 def _extract_diagonal_line_lengths_upper_triangle(R: np.ndarray, lmin: int = 2) -> np.ndarray:
@@ -757,33 +879,16 @@ def _extract_diagonal_line_lengths_upper_triangle(R: np.ndarray, lmin: int = 2) 
 
     This avoids double-counting mirrored diagonals.
     """
-    R = np.asarray(R, dtype=bool)
-    n = R.shape[0]
-    if n < 2:
-        return np.array([], dtype=int)
-
-    lengths: List[int] = []
-
-    for k in range(1, n):
-        diag = np.diag(R, k=k).astype(int)
-        if diag.size == 0:
-            continue
-
-        run_len = 0
-        for value in diag:
-            if value == 1:
-                run_len += 1
-            else:
-                if run_len >= lmin:
-                    lengths.append(run_len)
-                run_len = 0
-        if run_len >= lmin:
-            lengths.append(run_len)
-
-    return np.asarray(lengths, dtype=int)
+    return _diagonal_lines(R, lmin=lmin)[0]
 
 
-def compute_rqa_metrics(R: np.ndarray, lmin: int = 2) -> Dict[str, float]:
+def compute_rqa_metrics(
+    R: np.ndarray,
+    lmin: int = 2,
+    theiler_window: int = 0,
+    segment_starts: Optional[np.ndarray] = None,
+    line_cap: Optional[int] = None,
+) -> Dict[str, float]:
     """
     Compute basic recurrence quantification metrics.
 
@@ -792,50 +897,77 @@ def compute_rqa_metrics(R: np.ndarray, lmin: int = 2) -> Dict[str, float]:
     recurrence_rate
     determinism
     line_length
+    line_length_uncapped, n_lines, n_lines_at_cap
 
     Definitions
     -----------
-    - DET: proportion of recurrent points belonging to diagonal lines
-      of length >= lmin.
-    - L: mean diagonal line length.
+    - DET: proportion of recurrent points (outside the Theiler window)
+      belonging to diagonal lines of length >= lmin.
+    - L (``line_length``): mean diagonal line length in samples of the
+      embedded series.
+
+      Without ``line_cap`` this is the plain mean of all lines
+      (``line_length_uncapped``). For a nearly periodic signal the lines
+      span the whole matrix, so that mean grows with the duration of the
+      signal and is not a property of the signal.
+
+      With ``line_cap`` (2.2.0) L is the restricted mean line length
+      E[min(length, cap)]: a line of at least ``line_cap`` samples counts as
+      ``line_cap``; a shorter line counts with its length unless it is cut
+      by the border of the matrix or by a segment boundary, in which case
+      its length is unknown and it is left out. L is NaN when the matrix
+      is too small to contain a line of ``line_cap`` samples.
     """
     R = np.asarray(R, dtype=bool)
+    nan_out = {"recurrence_rate": np.nan, "determinism": np.nan, "line_length": np.nan,
+               "line_length_uncapped": np.nan, "n_lines": 0, "n_lines_at_cap": 0}
     if R.size == 0 or R.shape[0] < 2:
-        return {
-            "recurrence_rate": np.nan,
-            "determinism": np.nan,
-            "line_length": np.nan,
-        }
+        return nan_out
 
     n = R.shape[0]
-    offdiag_mask = ~np.eye(n, dtype=bool)
-    rr = recurrence_rate_from_matrix(R, exclude_diagonal=True)
-
-    # Count recurrent points in the upper triangle only for unique line extraction
-    recurrent_points_upper = np.sum(np.triu(R, k=1))
+    w = max(0, int(theiler_window))
+    rr = recurrence_rate_from_matrix(R, exclude_diagonal=True, theiler_window=w,
+                                     segment_starts=segment_starts)
+    if segment_starts is not None:
+        R = R & _outside_theiler_band(n, w, segment_starts)
+    bounds = np.concatenate([[0], np.asarray(segment_starts, dtype=int) if segment_starts is not None else [], [n]])
+    longest_block = int(np.max(np.diff(np.unique(np.clip(bounds, 0, n)))))
+    recurrent_points_upper = int(np.sum(np.triu(R, k=w + 1)))
     if recurrent_points_upper == 0:
-        return {
-            "recurrence_rate": rr,
-            "determinism": 0.0,
-            "line_length": 0.0,
-        }
+        out = dict(nan_out)
+        out.update({"recurrence_rate": rr, "determinism": 0.0, "line_length": 0.0, "line_length_uncapped": 0.0})
+        return out
 
-    diag_lengths = _extract_diagonal_line_lengths_upper_triangle(R, lmin=lmin)
-    if diag_lengths.size == 0:
-        return {
-            "recurrence_rate": rr,
-            "determinism": 0.0,
-            "line_length": 0.0,
-        }
+    lengths, censored = _diagonal_lines(R, lmin=lmin, theiler_window=w, segment_starts=segment_starts)
+    if lengths.size == 0:
+        out = dict(nan_out)
+        out.update({"recurrence_rate": rr, "determinism": 0.0, "line_length": 0.0, "line_length_uncapped": 0.0})
+        return out
 
-    recurrent_points_in_lines = int(np.sum(diag_lengths))
-    det = recurrent_points_in_lines / recurrent_points_upper if recurrent_points_upper > 0 else np.nan
-    L = float(np.mean(diag_lengths)) if diag_lengths.size > 0 else np.nan
+    det = float(np.sum(lengths)) / recurrent_points_upper
+    uncapped = float(np.mean(lengths))
+    n_cap = 0
+    if line_cap is None:
+        L = uncapped
+    else:
+        cap = int(line_cap)
+        at_cap = lengths >= cap
+        usable = at_cap | ~censored
+        n_cap = int(np.sum(at_cap))
+        if cap < 1 or (longest_block - w - 1) < cap:
+            L = np.nan
+        elif not np.any(usable):
+            L = np.nan
+        else:
+            L = float(np.mean(np.minimum(lengths[usable], cap)))
 
     return {
         "recurrence_rate": rr,
         "determinism": float(det),
         "line_length": L,
+        "line_length_uncapped": uncapped,
+        "n_lines": int(lengths.size),
+        "n_lines_at_cap": n_cap,
     }
 
 
@@ -871,6 +1003,7 @@ def compute_preliminary_regularity_index(
     cv_extent: float,
     jitter_local: float,
     shimmer_local: float,
+    line_length_saturation: float = INDEX_LINE_SATURATION_PERIODS,
 ) -> float:
     """
     Compute a preliminary 0-100 regularity index.
@@ -881,23 +1014,34 @@ def compute_preliminary_regularity_index(
     - higher SampEn pushes regularity downward
     - higher cycle-to-cycle variability pushes regularity downward
 
-    The exact weights here are intentionally modest and interpretable.
+    Terms (each clipped to 0..1) and weights:
+    0.35 DET + 0.20 L / line_length_saturation + 0.20 (1 - SampEn / 2)
+    + 0.10 (1 - CV rate / 25 %) + 0.05 (1 - CV half-extent / 50 %)
+    + 0.05 (1 - jitter / 20 %) + 0.05 (1 - shimmer / 50 %).
+    The weights and scales are heuristic and have not been validated
+    against perceptual or physiological criteria.
+
+    2.2.0: L is the restricted mean line length in vibrato periods and its
+    term saturates at ``line_length_saturation`` = 1 period (until 2.1.1:
+    12 samples of the 100 Hz contour, 0.66 period at 5.5 Hz). A strictly
+    periodic vibrato reaches 100. The index is NaN when any input is
+    missing; until 2.1.1 a missing input was scored as 0, which gave, for
+    example, 75 to a pitch glide without vibrato. An infinite SampEn (no
+    template match at all) is a valid result and scores 0 for that term.
     """
-    # Normalize to bounded ranges for a stable 0-100 index
+    inputs = [det, line_length, cv_rate, cv_extent, jitter_local, shimmer_local]
+    if not all(np.isfinite(v) for v in inputs) or np.isnan(sampen):
+        return np.nan
+    if not (np.isfinite(line_length_saturation) and line_length_saturation > 0):
+        return np.nan
+
     det_term = np.clip(det, 0.0, 1.0)
-
-    # Line length often ranges from ~3 to >10 in the papers, with much larger
-    # values for synthetic controls. Saturate softly around 12.
-    L_term = np.clip(line_length / 12.0, 0.0, 1.0)
-
-    # Sample entropy values around ~0.3-0.9 are common in regular notes,
-    # while much higher values reflect stronger complexity.
-    sampen_term = 1.0 - np.clip(sampen / 2.0, 0.0, 1.0) if np.isfinite(sampen) else 0.0
-
-    cv_rate_term = 1.0 - np.clip(cv_rate / 25.0, 0.0, 1.0) if np.isfinite(cv_rate) else 0.0
-    cv_extent_term = 1.0 - np.clip(cv_extent / 50.0, 0.0, 1.0) if np.isfinite(cv_extent) else 0.0
-    jitter_term = 1.0 - np.clip(jitter_local / 20.0, 0.0, 1.0) if np.isfinite(jitter_local) else 0.0
-    shimmer_term = 1.0 - np.clip(shimmer_local / 50.0, 0.0, 1.0) if np.isfinite(shimmer_local) else 0.0
+    L_term = np.clip(line_length / line_length_saturation, 0.0, 1.0)
+    sampen_term = 1.0 - np.clip(sampen / 2.0, 0.0, 1.0)
+    cv_rate_term = 1.0 - np.clip(cv_rate / 25.0, 0.0, 1.0)
+    cv_extent_term = 1.0 - np.clip(cv_extent / 50.0, 0.0, 1.0)
+    jitter_term = 1.0 - np.clip(jitter_local / 20.0, 0.0, 1.0)
+    shimmer_term = 1.0 - np.clip(shimmer_local / 50.0, 0.0, 1.0)
 
     score = (
         0.35 * det_term +
@@ -912,39 +1056,133 @@ def compute_preliminary_regularity_index(
     return float(np.clip(score * 100.0, 0.0, 100.0))
 
 
+# Label thresholds (2.2.0). Each class needs every listed condition.
+# Columns: DET >=, L (vibrato periods) >=, SampEn <=, jitter % <=, CV rate % <=,
+# shimmer % <=, CV half-extent % <=.
+LABEL_THRESHOLDS = {
+    "Highly regular / quasi-periodic": (0.98, 0.40, 0.25, 3.0, 4.0, 6.0, 10.0),
+    "Moderately regular": (0.90, 0.25, 0.60, 7.0, 8.0, 12.0, 20.0),
+}
+# "Irregular / complex" when DET is below, L is below, or any other measure is above:
+LABEL_IRREGULAR = (0.80, 0.18, 0.90, 12.0, 14.0, 25.0, 40.0)
+
+
 def classify_regularity(
     det: float,
     line_length: float,
     sampen: float,
     num_cycles: int,
+    cv_rate: Optional[float] = None,
+    cv_extent: Optional[float] = None,
+    jitter_local: Optional[float] = None,
+    shimmer_local: Optional[float] = None,
 ) -> str:
     """
     Preliminary qualitative regularity label.
 
-    These thresholds are intentionally conservative and guided by the
-    broad patterns shown in the papers:
-    - more regular notes tend to have high DET, longer diagonal lines,
-      and lower SampEn
-    - more irregular notes tend to show the opposite
+    2.2.0: the label uses the recurrence measures (DET, L in vibrato
+    periods, SampEn) and, when they are supplied, the cycle-to-cycle
+    measures (jitter, CV of rate, shimmer, CV of half-extent). A class is
+    given only when every available measure meets its threshold
+    (``LABEL_THRESHOLDS``); "Irregular / complex" when any measure passes
+    its ``LABEL_IRREGULAR`` limit. Until 2.1.1 the cycle measures were
+    ignored, so a vibrato with 10 % rate jitter could be "Highly regular".
+    The thresholds were set on synthetic contours of known irregularity
+    (tests/audit_2_2_cycle_regularity.py); they are descriptive and have
+    not been validated on voices.
     """
-    if num_cycles < 5:
+    if num_cycles < MIN_CYCLES_FOR_INDEX:
         return "Insufficient data"
 
-    if np.isfinite(det) and np.isfinite(line_length) and np.isfinite(sampen):
-        if det >= 0.94 and line_length >= 8.0 and sampen <= 0.50:
-            return "Highly regular / quasi-periodic"
-        if det >= 0.90 and line_length >= 5.0 and sampen <= 0.95:
-            return "Moderately regular"
-        if det < 0.85 or line_length < 4.0 or sampen > 1.20:
-            return "Irregular / complex"
-        return "Mixed or transition-rich"
+    if not (np.isfinite(det) and np.isfinite(line_length) and (np.isfinite(sampen) or sampen == np.inf)):
+        return "Undetermined"
 
-    return "Undetermined"
+    cycle = [jitter_local, cv_rate, shimmer_local, cv_extent]
+    cycle = [np.nan if v is None else float(v) for v in cycle]
+
+    def meets(th):
+        if not (det >= th[0] and line_length >= th[1] and sampen <= th[2]):
+            return False
+        return all((not np.isfinite(v)) or v <= lim for v, lim in zip(cycle, th[3:]))
+
+    for label, th in LABEL_THRESHOLDS.items():
+        if meets(th):
+            return label
+    th = LABEL_IRREGULAR
+    if (det < th[0] or line_length < th[1] or sampen > th[2]
+            or any(np.isfinite(v) and v > lim for v, lim in zip(cycle, th[3:]))):
+        return "Irregular / complex"
+    return "Mixed or transition-rich"
 
 
 # ---------------------------------------------------------------------
 # Main analysis function
 # ---------------------------------------------------------------------
+
+def split_contour_segments(times: np.ndarray, values: np.ndarray,
+                           max_gap_s: Optional[float] = None) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """Split a contour at holes in its time axis (unvoiced stretches, region boundaries).
+
+    Frames with a missing time or value are dropped first. A new segment
+    starts where two consecutive remaining frames are further apart than
+    ``max_gap_s`` (default: 30 ms or 2.5 frame steps, whichever is larger).
+    Shorter holes are bridged by the resampling interpolation.
+    """
+    t = _as_float_array(times)
+    v = _as_float_array(values)
+    ok = np.isfinite(t) & np.isfinite(v)
+    t, v = t[ok], v[ok]
+    if t.size < 2:
+        return []
+    order = np.argsort(t, kind="stable")
+    t, v = t[order], v[order]
+    d = np.diff(t)
+    pos = d[d > 0]
+    step = float(np.median(pos)) if pos.size else np.nan
+    if max_gap_s is None:
+        max_gap_s = max(MAX_BRIDGED_GAP_S, 2.5 * step) if np.isfinite(step) else MAX_BRIDGED_GAP_S
+    cuts = np.flatnonzero(d > float(max_gap_s) + 1e-9) + 1
+    return [(tt, vv) for tt, vv in zip(np.split(t, cuts), np.split(v, cuts)) if tt.size >= 2]
+
+
+def period_normalised_series(times_uniform: np.ndarray, contour: np.ndarray, period_s: float,
+                             points_per_period: int = NONLINEAR_POINTS_PER_PERIOD,
+                             origin_s: Optional[float] = None) -> np.ndarray:
+    """Contour resampled at ``points_per_period`` points per vibrato period, detrended.
+
+    The contour (cubic-spline interpolated) is sampled every
+    period / points_per_period seconds and its running mean over exactly one
+    period (trapezoidal window) is subtracted. That window has zero gain at
+    the vibrato rate and its harmonics and unit gain at zero frequency, so
+    it removes pitch drift and slow pitch movement without changing the
+    vibrato cycle. Half a period is lost at each end. Returns an empty
+    array when fewer than two periods remain. ``origin_s`` puts the sampling
+    instants on the grid origin_s + k x step, so that several segments of
+    one note are sampled at the same phases.
+    """
+    t = _as_float_array(times_uniform)
+    x = _as_float_array(contour)
+    ok = np.isfinite(t) & np.isfinite(x)
+    t, x = t[ok], x[ok]
+    n_pp = 2 * max(2, int(round(points_per_period / 2.0)))
+    if t.size < 4 or not (np.isfinite(period_s) and period_s > 0):
+        return np.array([], dtype=float)
+    step = float(period_s) / n_pp
+    first = t[0]
+    if origin_s is not None and np.isfinite(origin_s):
+        first = origin_s + step * np.ceil((t[0] - origin_s) / step - 1e-9)
+    n = int(np.floor((t[-1] - first) / step + 1e-9)) + 1
+    if n < 3 * n_pp + 1:
+        return np.array([], dtype=float)
+    grid = first + step * np.arange(n)
+    y = CubicSpline(t, x)(grid)
+    kernel = np.ones(n_pp + 1, dtype=float)
+    kernel[0] = kernel[-1] = 0.5
+    kernel /= n_pp
+    baseline = np.convolve(y, kernel, mode="valid")
+    half = n_pp // 2
+    return y[half:half + baseline.size] - baseline
+
 
 def analyze_vibrato_regularity(
     times: np.ndarray,
@@ -965,22 +1203,42 @@ def analyze_vibrato_regularity(
     target_recurrence_rate: float = 0.05,
     epsilon_step: float = 0.05,
     lmin: int = 2,
+    max_gap_s: Optional[float] = None,
+    points_per_period: Optional[int] = NONLINEAR_POINTS_PER_PERIOD,
+    embedding_delay_periods: Optional[float] = EMBEDDING_DELAY_PERIODS,
+    line_cap_periods: float = RQA_LINE_CAP_PERIODS,
 ) -> RegularityResult:
     """
     End-to-end regularity analysis from a pitch contour.
 
-    Pipeline
-    --------
+    Pipeline (2.2.0)
+    ----------------
     1. Convert pitch to cents relative to mean f0.
-    2. Resample to a uniform 100 Hz grid.
-    3. Low-pass filter the contour for regularity analysis.
-    4. Extract local full-cycle rate and extent.
-    5. Compute local jitter and shimmer.
-    6. Compute Sample Entropy.
-    7. Z-score the regularized contour and build phase-space embedding.
-    8. Compute recurrence matrix with adaptive epsilon.
-    9. Extract DET and L.
-    10. Compute a preliminary regularity score and label.
+    2. Split the contour at holes in the time axis (unvoiced stretches and
+       boundaries between analysed regions). Pass the original time stamps
+       of the frames: a time axis that was closed up over a hole hides it.
+    3. Per segment: resample to a uniform grid, low-pass, extract full
+       cycles (peak to peak) with their rate and half-extent.
+    4. Local jitter and shimmer between neighbouring cycles only; CVs over
+       all cycles.
+    5. Per segment: resample the low-passed contour at ``points_per_period``
+       points per mean vibrato period and subtract its one-period running
+       mean (see :func:`period_normalised_series`); z-score over all
+       segments.
+    6. Sample Entropy on that series (templates inside segments).
+    7. Phase-space embedding with a delay of ``embedding_delay_periods``
+       vibrato periods; recurrence matrix with epsilon at the
+       ``target_recurrence_rate`` quantile and a Theiler window of
+       (dimension - 1) x delay; recurrences are counted inside segments.
+    8. DET and L. L is the restricted mean diagonal line length (cap
+       ``line_cap_periods``), expressed in vibrato periods.
+    9. Index and label, only when at least 5 cycles were found.
+
+    ``embedding_delay`` (samples) and ``epsilon_step`` are kept for
+    compatibility. ``embedding_delay`` is used only when
+    ``embedding_delay_periods`` or ``points_per_period`` is None (legacy
+    series on the uniform grid, delay in samples); ``epsilon_step`` is not
+    used.
     """
     times = _as_float_array(times)
     pitch_hz = _as_float_array(pitch_hz)
@@ -989,108 +1247,176 @@ def analyze_vibrato_regularity(
         raise ValueError("times and pitch_hz must have the same length")
 
     cents_raw, mean_f0_hz = hz_to_cents_relative_to_mean_f0(pitch_hz)
-    t_uniform, cents_uniform = resample_to_uniform_time(
-        times,
-        cents_raw,
-        new_sr=resample_fs,
-        method=resample_method,
-    )
 
-    if t_uniform is None or cents_uniform is None or len(t_uniform) < 5:
+    t_parts: List[np.ndarray] = []
+    raw_parts: List[np.ndarray] = []
+    reg_parts: List[np.ndarray] = []
+    seg_contours: List[Tuple[np.ndarray, np.ndarray]] = []
+    keys = ("peak_indices", "trough_indices", "cycle_peak_indices", "cycle_trough_indices",
+            "cycle_times_s", "cycle_rates_hz", "cycle_extents_cents", "cycle_adjacent_to_previous")
+    collected: Dict[str, List[np.ndarray]] = {k: [] for k in keys}
+    offset = 0
+    for seg_t, seg_c in split_contour_segments(times, cents_raw, max_gap_s=max_gap_s):
+        t_u, c_u = resample_to_uniform_time(seg_t, seg_c, new_sr=resample_fs, method=resample_method)
+        if t_u is None or c_u is None or len(t_u) < 5:
+            continue
+        reg = lowpass_filter_contour(c_u, fs=resample_fs, cutoff_hz=lowpass_cutoff_hz,
+                                     order=lowpass_order, preserve_nans=True)
+        cd = detect_local_vibrato_cycles(
+            t_u, reg, fs=resample_fs, min_rate_hz=min_rate_hz, max_rate_hz=max_rate_hz,
+            peak_prominence_cents=peak_prominence_cents, min_extent_cents=min_extent_cents,
+        )
+        if t_parts:
+            # One empty sample between segments keeps them apart in plots.
+            t_parts.append(np.array([t_parts[-1][-1] + 1.0 / resample_fs]))
+            raw_parts.append(np.array([np.nan]))
+            reg_parts.append(np.array([np.nan]))
+            offset += 1
+        for k in keys[:4]:
+            collected[k].append(np.asarray(cd[k], dtype=int) + offset)
+        for k in keys[4:7]:
+            collected[k].append(np.asarray(cd[k], dtype=float))
+        adj = np.asarray(cd["cycle_adjacent_to_previous"], dtype=bool).copy()
+        if adj.size:
+            adj[0] = False
+        collected[keys[7]].append(adj)
+        t_parts.append(t_u)
+        raw_parts.append(c_u)
+        reg_parts.append(reg)
+        seg_contours.append((t_u, reg))
+        offset += len(t_u)
+
+    if not t_parts:
         raise ValueError("Failed to create a valid uniformly sampled regularity contour.")
 
-    cents_regularized = lowpass_filter_contour(
-        cents_uniform,
-        fs=resample_fs,
-        cutoff_hz=lowpass_cutoff_hz,
-        order=lowpass_order,
-        preserve_nans=True,
-    )
-
-    cycle_data = detect_local_vibrato_cycles(
-        t_uniform,
-        cents_regularized,
-        fs=resample_fs,
-        min_rate_hz=min_rate_hz,
-        max_rate_hz=max_rate_hz,
-        peak_prominence_cents=peak_prominence_cents,
-        min_extent_cents=min_extent_cents,
-    )
+    t_uniform = np.concatenate(t_parts)
+    cents_uniform = np.concatenate(raw_parts)
+    cents_regularized = np.concatenate(reg_parts)
+    cycle_data = {k: np.concatenate(v) for k, v in collected.items()}
+    num_segments = len(seg_contours)
 
     cycle_times_s = cycle_data["cycle_times_s"]
     cycle_rates_hz = cycle_data["cycle_rates_hz"]
     cycle_extents_cents = cycle_data["cycle_extents_cents"]
+    adjacent = cycle_data["cycle_adjacent_to_previous"]
+    num_cycles = int(len(cycle_times_s))
 
-    jitter_local = compute_vibrato_jitter_local(cycle_times_s)
-    shimmer_local = compute_vibrato_shimmer_local(cycle_extents_cents)
+    jitter_local = compute_vibrato_jitter_local(cycle_times_s, adjacent)
+    shimmer_local = compute_vibrato_shimmer_local(cycle_extents_cents, adjacent)
 
     cv_rate = compute_cv_from_series(cycle_rates_hz)
     cv_extent = compute_cv_from_series(cycle_extents_cents)
 
-    sampen = sample_entropy_acosta(
-        cents_regularized,
-        m=sampen_m,
-        r=sampen_r,
-        distance=sampen_distance,
-        normalize=True,
-    )
+    notes: List[str] = []
 
-    contour_z = _zscore(cents_regularized)
-    contour_z_valid = contour_z[np.isfinite(contour_z)]
+    # ---------------- nonlinear layer ----------------
+    sampen = det = line_length = rr = epsilon = np.nan
+    # Mean period of the accepted cycles: for a run of neighbouring cycles it
+    # is the span between the first and last peak divided by their number.
+    period_s = float(np.mean(cycle_times_s)) if num_cycles >= MIN_CYCLES_FOR_NONLINEAR else np.nan
+    period_mode = points_per_period is not None and embedding_delay_periods is not None
+    n_pp = 0
+    delay = max(1, int(embedding_delay))
+    series: List[np.ndarray] = []
+    if period_mode and np.isfinite(period_s):
+        n_pp = 2 * max(2, int(round(points_per_period / 2.0)))
+        delay = max(1, int(round(float(embedding_delay_periods) * n_pp)))
+        origin = float(seg_contours[0][0][0])
+        series = [period_normalised_series(t_u, reg, period_s, n_pp, origin_s=origin)
+                  for t_u, reg in seg_contours]
+    elif not period_mode:
+        series = [reg[np.isfinite(reg)] for _, reg in seg_contours]
+    span = (embedding_dimension - 1) * delay
+    series = [x for x in series if x.size > max(span, sampen_m + 1)]
 
-    embedded = phase_space_embedding(
-        contour_z_valid,
-        dimension=embedding_dimension,
-        delay=embedding_delay,
-    )
+    total = int(sum(x.size for x in series))
+    if total > MAX_NONLINEAR_POINTS:
+        # Keep the centre of the pooled series (memory bound of the recurrence matrix).
+        drop = total - MAX_NONLINEAR_POINTS
+        head, tail = drop // 2, drop - drop // 2
+        trimmed: List[np.ndarray] = []
+        for x in series:
+            cut = min(head, x.size)
+            x, head = x[cut:], head - cut
+            trimmed.append(x)
+        for i in range(len(trimmed) - 1, -1, -1):
+            cut = min(tail, trimmed[i].size)
+            trimmed[i] = trimmed[i][:trimmed[i].size - cut]
+            tail -= cut
+        series = [x for x in trimmed if x.size > max(span, sampen_m + 1)]
+        notes.append("Long note: the nonlinear measures use the central part of the contour.")
 
-    R, epsilon, rr = adaptive_recurrence_matrix(
-        embedded,
-        target_rr=target_recurrence_rate,
-        epsilon_step=epsilon_step,
-        metric="euclidean",
-    )
-
-    rqa = compute_rqa_metrics(R, lmin=lmin)
-    det = rqa["determinism"]
-    line_length = rqa["line_length"]
+    contour_z_valid = np.array([], dtype=float)
+    embedded = np.empty((0, embedding_dimension), dtype=float)
+    R = np.empty((0, 0), dtype=bool)
+    if series:
+        pooled = np.concatenate(series)
+        sd = float(np.std(pooled, ddof=0))
+        if sd > 0:
+            mu = float(np.mean(pooled))
+            z_series = [(x - mu) / sd for x in series]
+            contour_z_valid = np.concatenate(z_series)
+            sampen = sample_entropy_segments(z_series, m=sampen_m, r=sampen_r, distance=sampen_distance)
+            blocks = [phase_space_embedding(z, dimension=embedding_dimension, delay=delay) for z in z_series]
+            blocks = [blk for blk in blocks if blk.shape[0] > 0]
+            if blocks:
+                embedded = np.vstack(blocks)
+                starts = np.cumsum([0] + [blk.shape[0] for blk in blocks[:-1]])
+                R, epsilon, rr = adaptive_recurrence_matrix(
+                    embedded, target_rr=target_recurrence_rate, epsilon_step=epsilon_step,
+                    metric="euclidean", theiler_window=span, segment_starts=starts,
+                )
+                cap = int(round(line_cap_periods * n_pp)) if n_pp else None
+                rqa = compute_rqa_metrics(R, lmin=lmin, theiler_window=span,
+                                          segment_starts=starts, line_cap=cap)
+                det = rqa["determinism"]
+                rr = rqa["recurrence_rate"]
+                # In period mode L is expressed in vibrato periods.
+                line_length = rqa["line_length"] / n_pp if n_pp else rqa["line_length"]
 
     mean_rate = _safe_mean(cycle_rates_hz)
     mean_extent = _safe_mean(cycle_extents_cents)
 
-    regularity_index = compute_preliminary_regularity_index(
+    if num_cycles >= MIN_CYCLES_FOR_INDEX:
+        regularity_index = compute_preliminary_regularity_index(
+            det=det,
+            line_length=line_length,
+            sampen=sampen,
+            cv_rate=cv_rate,
+            cv_extent=cv_extent,
+            jitter_local=jitter_local,
+            shimmer_local=shimmer_local,
+            line_length_saturation=INDEX_LINE_SATURATION_PERIODS if n_pp else 12.0,
+        )
+    else:
+        regularity_index = np.nan
+
+    regularity_label = classify_regularity(
         det=det,
         line_length=line_length,
         sampen=sampen,
+        num_cycles=num_cycles,
         cv_rate=cv_rate,
         cv_extent=cv_extent,
         jitter_local=jitter_local,
         shimmer_local=shimmer_local,
     )
 
-    regularity_label = classify_regularity(
-        det=det,
-        line_length=line_length,
-        sampen=sampen,
-        num_cycles=int(len(cycle_times_s)),
-    )
-
     reliability_label = assess_reliability(
-        num_cycles=int(len(cycle_times_s)),
+        num_cycles=num_cycles,
         n_samples=int(len(contour_z_valid)),
         sample_entropy=sampen,
         determinism=det,
     )
 
-    notes: List[str] = []
-    if len(cycle_times_s) < 5:
-        notes.append("Fewer than 5 cycles were found; interpret regularity cautiously.")
-    if np.isfinite(det) and det > 0.98:
-        notes.append("Very high DET may partly reflect smooth waveform structure.")
+    if num_cycles < MIN_CYCLES_FOR_INDEX:
+        notes.append("Fewer than 5 vibrato cycles were found; no regularity index or label is reported.")
+    if num_segments > 1:
+        notes.append(f"The contour has {num_segments} separate segments; cycles are not compared across them.")
     if np.isfinite(sampen) and sampen > 1.5:
         notes.append("High Sample Entropy suggests strong complexity or instability.")
     if np.isfinite(cv_extent) and cv_extent > 40:
-        notes.append("Extent variability is relatively high across cycles.")
+        notes.append("Half-extent variability is relatively high across cycles.")
 
     return RegularityResult(
         times_uniform=t_uniform,
@@ -1105,7 +1431,7 @@ def analyze_vibrato_regularity(
         cycle_times_s=cycle_times_s,
         cycle_rates_hz=cycle_rates_hz,
         cycle_extents_cents=cycle_extents_cents,
-        num_cycles=int(len(cycle_times_s)),
+        num_cycles=num_cycles,
 
         jitter_local_percent=jitter_local,
         shimmer_local_percent=shimmer_local,
@@ -1129,6 +1455,13 @@ def analyze_vibrato_regularity(
         regularity_label=regularity_label,
         reliability_label=reliability_label,
         notes=notes,
+
+        vibrato_period_s=period_s,
+        points_per_period=int(n_pp),
+        embedding_delay_points=int(delay),
+        theiler_window_points=int(span),
+        line_cap_periods=float(line_cap_periods) if n_pp else np.nan,
+        num_segments=int(num_segments),
     )
 
 
@@ -1184,6 +1517,15 @@ def regularity_result_to_dict(result: RegularityResult) -> Dict[str, float]:
         "Regularity_CV_HalfExtent_%": result.cv_extent_percent,
         "Regularity_CV_NonlinearCycleRate_%": result.cv_rate_percent,
         "Regularity_CV_NonlinearCycleHalfExtent_%": result.cv_extent_percent,
+
+        # 2.2.0: definitions behind SampEn / DET / L (L is in vibrato periods)
+        "Regularity_L_periods": result.line_length,
+        "Regularity_LineCap_periods": result.line_cap_periods,
+        "Regularity_VibratoPeriod_s": result.vibrato_period_s,
+        "Regularity_PointsPerPeriod": result.points_per_period,
+        "Regularity_EmbeddingDelay_points": result.embedding_delay_points,
+        "Regularity_TheilerWindow_points": result.theiler_window_points,
+        "Regularity_NumSegments": result.num_segments,
     }
 
 
@@ -1549,18 +1891,20 @@ def plot_regularity_analysis(
         2,
         3,
         height_ratios=[1.0, 1.05],
-        hspace=0.36,
-        wspace=0.22,
+        hspace=0.34,
+        wspace=0.30,
     )
-    fig.subplots_adjust(left=0.045, right=0.985, top=0.90, bottom=0.065)
+    fig.subplots_adjust(left=0.05, right=0.985, top=0.875, bottom=0.065)
 
+    # Title and file name on separate lines above the panel titles.
     fig.suptitle(
-        f"VibratoScope - Nonlinear Regularity Analysis\n{base_name}",
+        "VibratoScope - Nonlinear Regularity Analysis",
         fontsize=16,
         fontweight="bold",
         color="#edf4ff",
-        y=0.965,
+        y=0.985,
     )
+    fig.text(0.5, 0.938, base_name, ha="center", va="center", fontsize=11.5, color="#b7c9e6")
 
     # ------------------------------------------------------------
     # Panel 1: mean-centered and regularized contour
@@ -1573,8 +1917,8 @@ def plot_regularity_analysis(
 
     if np.any(valid_raw):
         ax1.plot(
-            result.times_uniform[valid_raw],
-            result.cents_raw_mean_centered[valid_raw],
+            result.times_uniform,
+            result.cents_raw_mean_centered,
             label="Mean-centered contour",
             linewidth=1.20,
             color=_REG_PAL["pitch"],
@@ -1584,8 +1928,8 @@ def plot_regularity_analysis(
 
     if np.any(valid_reg):
         ax1.plot(
-            result.times_uniform[valid_reg],
-            result.cents_regularized[valid_reg],
+            result.times_uniform,
+            result.cents_regularized,
             label="Regularized contour",
             linewidth=2.25,
             color=_REG_PAL["regularized"],
@@ -1638,7 +1982,10 @@ def plot_regularity_analysis(
         xlabel="Time (s)",
         ylabel="Cents relative to mean F0",
     )
-    leg1 = ax1.legend(fontsize=7.4, loc="lower right")
+    # Room below the contour for the legend, so that it covers no data.
+    y_lo, y_hi = ax1.get_ylim()
+    ax1.set_ylim(y_lo - 0.20 * (y_hi - y_lo), y_hi)
+    leg1 = ax1.legend(fontsize=7.4, loc="lower center", ncol=4, columnspacing=1.2, handlelength=1.6)
     _style_legend(leg1)
 
     # ------------------------------------------------------------
@@ -1696,6 +2043,7 @@ def plot_regularity_analysis(
                 label="End",
             )
 
+            ax2.margins(0.22)
             leg2 = ax2.legend(fontsize=7.4, loc="upper right")
             _style_legend(leg2)
         else:
@@ -1721,12 +2069,18 @@ def plot_regularity_analysis(
             fontsize=9,
         )
 
-    _draw_small_note(ax2, "Embedding: m=3, τ=4", x=0.03, y=0.96, fontsize=7.4)
+    emb_dim = result.embedded.shape[1] if (result.embedded is not None and result.embedded.ndim == 2) else 0
+    if result.points_per_period:
+        emb_note = (f"Embedding: m={emb_dim}, τ={result.embedding_delay_points} points "
+                    f"({result.embedding_delay_points / result.points_per_period:.2f} period)")
+    else:
+        emb_note = f"Embedding: m={emb_dim}, τ={result.embedding_delay_points} samples"
+    _draw_small_note(ax2, emb_note, x=0.03, y=0.96, fontsize=7.4)
 
     _style_card_axis(
         ax2,
         "Phase-space projection",
-        xlabel="x[t]",
+        xlabel="x[t]  (z-scored, detrended contour)",
         ylabel="x[t + τ]",
     )
 
@@ -1737,27 +2091,25 @@ def plot_regularity_analysis(
     _add_gradient_background(ax3, "#ffffff", "#f7fbff")
 
     if result.recurrence_matrix is not None and result.recurrence_matrix.size > 0:
-        R = np.asarray(result.recurrence_matrix.astype(float), dtype=float)
-        cmap_rec = LinearSegmentedColormap.from_list(
-            "recurrence_modern",
-            ["#ffffff", "#dbeafe", "#1d4ed8", "#0f172a"],
-        )
+        R = np.asarray(result.recurrence_matrix, dtype=float)
+        # Dark panel background with light recurrence points, as in the
+        # other panels of the report.
+        cmap_rec = ListedColormap(["#0a1728", "#7dd3fc"])
+        n_pp = float(result.points_per_period) if result.points_per_period else 1.0
+        span = R.shape[0] / n_pp
         ax3.imshow(
             R,
             origin="lower",
             aspect="auto",
             cmap=cmap_rec,
+            vmin=0.0,
+            vmax=1.0,
             interpolation="nearest",
+            extent=(0.0, span, 0.0, span),
             zorder=2,
         )
-        ax3.set_facecolor("#0a1728")
-        ax3.tick_params(axis="both", colors="#edf4ff")
-        ax3.xaxis.label.set_color("#edf4ff")
-        ax3.yaxis.label.set_color("#edf4ff")
-        ax3.title.set_color("#edf4ff")
-
-        for spine in ax3.spines.values():
-            spine.set_color("#365f8a")
+        ax3.xaxis.set_major_locator(MaxNLocator(nbins=8, integer=True))
+        ax3.yaxis.set_major_locator(MaxNLocator(nbins=8, integer=True))
     else:
         ax3.text(
             0.5,
@@ -1766,20 +2118,21 @@ def plot_regularity_analysis(
             transform=ax3.transAxes,
             ha="center",
             va="center",
-            color="#64748b",
+            color="#b7c9e6",
             fontsize=9,
         )
 
     rr_text = _fmt_plot_value(result.recurrence_rate, ".3f")
     eps_text = _fmt_plot_value(result.epsilon, ".3f")
-    _draw_small_note(ax3, f"RR = {rr_text} | ε = {eps_text}", x=0.03, y=0.96, fontsize=7.4)
+    unit = "vibrato periods" if result.points_per_period else "samples"
 
     _style_card_axis(
         ax3,
-        "Recurrence plot",
-        xlabel="j",
-        ylabel="i",
+        f"Recurrence plot (RR = {rr_text}, ε = {eps_text})",
+        xlabel=f"Time j ({unit})",
+        ylabel=f"Time i ({unit})",
     )
+    ax3.grid(False)
 
     # ------------------------------------------------------------
     # Panel 4: nonlinear cycle-domain rate and half-extent
@@ -1855,6 +2208,24 @@ def plot_regularity_analysis(
                 zorder=2,
             )
 
+    # Minimum axis spans: a regular vibrato must look regular. Without them
+    # the axes zoom into hundredths of a cent or of a hertz.
+    def _span(axis, values, min_half_span, rel_half_span, below=1.0):
+        v = np.asarray(values, dtype=float)
+        v = v[np.isfinite(v)]
+        if v.size == 0:
+            return
+        centre = 0.5 * (float(np.min(v)) + float(np.max(v)))
+        half = 0.5 * (float(np.max(v)) - float(np.min(v)))
+        half = max(1.15 * half, min_half_span, rel_half_span * abs(float(np.mean(v))))
+        # 30 % head-room above the data for the legend.
+        axis.set_ylim(centre - below * half, centre + 1.6 * half)
+
+    # Different lower margins keep two flat series from lying on each other.
+    _span(ax4, result.cycle_rates_hz, 0.25, 0.05, below=1.0)        # at least +/- 0.25 Hz or 5 %
+    _span(ax4b, result.cycle_extents_cents, 2.0, 0.10, below=1.9)   # at least +/- 2 cents or 10 %
+    ax4.xaxis.set_major_locator(MaxNLocator(nbins=10, integer=True, min_n_ticks=1))
+
     ax4b.set_ylabel("Cycle half-extent (cents)", color=_REG_PAL["extent"], fontsize=8.6)
     ax4b.tick_params(axis="y", colors=_REG_PAL["extent"], labelsize=7.8)
     ax4b.spines["right"].set_color(_REG_PAL["extent"])
@@ -1870,7 +2241,7 @@ def plot_regularity_analysis(
         labels.append("Cycle half-extent")
 
     if handles:
-        leg4 = ax4.legend(handles, labels, fontsize=7.4, loc="best")
+        leg4 = ax4b.legend(handles, labels, fontsize=7.4, loc="upper center", ncol=2)
         _style_legend(leg4)
 
     _style_card_axis(
@@ -1888,9 +2259,9 @@ def plot_regularity_analysis(
 
     metric_names = [
         "DET",
-        "L",
+        "L\n(periods)" if result.points_per_period else "L",
         "SampEn",
-        "Cycle\nshimmer",
+        "Cycle\nshimmer\n(half-ext.)",
         "Cycle CV\nrate",
         "Cycle CV\nhalf-ext.",
         "Cycle\njitter",
@@ -1908,7 +2279,9 @@ def plot_regularity_analysis(
 
     metric_vals_display = [
         _normalise_for_bar(result.determinism, 1.0, inverse=False),
-        _normalise_for_bar(result.line_length, 15.0, inverse=False),
+        _normalise_for_bar(result.line_length,
+                           INDEX_LINE_SATURATION_PERIODS if result.points_per_period else 15.0,
+                           inverse=False),
         _normalise_for_bar(result.sample_entropy, 2.0, inverse=True),
         _normalise_for_bar(result.shimmer_local_percent, 50.0, inverse=True),
         _normalise_for_bar(result.cv_rate_percent, 25.0, inverse=True),
@@ -1941,7 +2314,7 @@ def plot_regularity_analysis(
         zorder=3,
     )
 
-    ax5.set_ylim(0, 112)
+    ax5.set_ylim(0, 130)
     ax5.axhline(
         50,
         color="#94a3b8",
@@ -2016,8 +2389,9 @@ def plot_regularity_analysis(
         ["Mean cycle rate", f"{mean_rate_text} Hz"],
         ["Mean cycle half-ext.", f"{mean_extent_text} cents"],
         ["SampEn", sampen_text],
-        ["DET / L / RR", f"{det_text} / {L_text} / {rr_text}"],
-        ["Cycle jitter / shimmer", f"{jitter_text}% / {shimmer_text}%"],
+        ["DET / L (periods) / RR" if result.points_per_period else "DET / L / RR",
+         f"{det_text} / {L_text} / {rr_text}"],
+        ["Cycle jitter / half-ext. shimmer", f"{jitter_text}% / {shimmer_text}%"],
         ["Cycle CV rate", f"{cv_rate_text}%"],
         ["Cycle CV half-ext.", f"{cv_extent_text}%"],
         ["Index", f"{reg_index_text}/100"],
