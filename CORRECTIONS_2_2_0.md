@@ -10,7 +10,7 @@ The corrections were made in place: the names of the exported values are kept, a
 
 | Value | Change |
 |---|---|
-| Primary rate and half-extent (full cycle) | Extrema are timed on the contour low-passed at 20 Hz and read on the unfiltered contour; half-cycles next to an interruption or onset are excluded; the outlier filter keeps deep, repeating excursions. Clean synthetic vowels: median change below 0.003 Hz and 0.1 cent. Singing excerpts: see "Benchmark of the published measurements". |
+| Primary rate and half-extent (full cycle) | The primary rate is the reciprocal of the mean period of the complete cycles (2.1.x: mean of the per-cycle rates; identical for regular vibrato). Extrema are timed on the contour low-passed at 20 Hz and read on the unfiltered contour; half-cycles next to an interruption or onset are excluded; the outlier filter keeps deep, repeating excursions. Clean synthetic vowels: median change below 0.004 Hz and 0.1 cent. Singing excerpts: see "Benchmark of the published measurements". |
 | Jitter, shimmer and CV of cycles | Cycle-to-cycle values from same-kind extrema; no differences across gaps or region boundaries; SD with ddof = 1 throughout. `Global_Jitter` and `Jitter` (region table) are cycle-to-cycle jitter; the former value is `CV_HalfCycleDuration_%`. |
 | `Regularity_SampEn`, `Regularity_DET`, `Regularity_L`, `Regularity_Index` | Computed on a detrended series with 16 points per vibrato period, where vibrato is present. `Regularity_L` is in vibrato periods (maximum 3). The index is not reported below 5 cycles. |
 | `Integrated_CoreFMRegularityIndex` (Core FM) | Default definition is "2.2": corrected dynamics and components, no reweighting of missing components, no score without vibrato, each selected region scored on its own, variability measured about a slow trend. `corefm_definition = "2.0.3"` or `"2.0.3+period_sync"` reproduces the earlier definitions. |
@@ -20,6 +20,10 @@ The corrections were made in place: the names of the exported values are kept, a
 | `ModShape_*` | Harmonic content in a band that keeps harmonics 2 and 3; signed asymmetries; power fractions independent of zero padding (Part 4). |
 | `SFAMFM_*` | F0 and audio on one time origin; harmonics demodulated along h x F0; coupling at 1x and 2x the vibrato rate; explained variance is a variance fraction (Part 5). |
 | `Research_*`, `Profile_*` | Variability is tested before envelope shape; counts are full cycles; short excerpts return `uncertain_short_excerpt` (Part 5). |
+
+## New experimental output
+
+`vibrato_periodicity.py` adds a cycle-to-cycle periodicity index (keys `Periodicity_*`, Research Mode only), described in Part 6. It is experimental, replaces no value and has not been validated against listener judgements.
 
 ## Changes in the interface file (`gui_pyside6_fixed.py`)
 
@@ -39,14 +43,16 @@ Median absolute difference from the target (synthetic) or from the reference (si
 
 | Material | Estimator | Rate (Hz) | Half-extent (cents) |
 |---|---|---|---|
-| Synthetic | Praat | 0.004 -> 0.005 | 2.15 -> 2.12 |
-| Synthetic | pYIN | 0.003 -> 0.004 | 0.92 -> 0.85 |
-| Synthetic | HPS | 0.004 -> 0.003 | 1.65 -> 1.65 |
-| Synthetic | REAPER | 0.005 -> 0.006 | 3.42 -> 3.48 |
-| Singing | Praat | 0.041 -> 0.042 | 22.5 -> 15.0 |
-| Singing | pYIN | 0.046 -> 0.057 | 9.1 -> 7.8 |
-| Singing | HPS | 0.074 -> 0.062 | 16.4 -> 12.9 |
-| Singing | REAPER | 0.027 -> 0.058 | 11.4 -> 16.4 |
+| Synthetic | Praat | 0.004 -> 0.002 | 2.15 -> 2.12 |
+| Synthetic | pYIN | 0.003 -> 0.003 | 0.92 -> 0.85 |
+| Synthetic | HPS | 0.004 -> 0.002 | 1.65 -> 1.65 |
+| Synthetic | REAPER | 0.005 -> 0.003 | 3.42 -> 3.48 |
+| Singing | Praat | 0.041 -> 0.025 | 22.5 -> 15.0 |
+| Singing | pYIN | 0.046 -> 0.029 | 9.1 -> 7.8 |
+| Singing | HPS | 0.074 -> 0.037 | 16.4 -> 12.9 |
+| Singing | REAPER | 0.027 -> 0.050 | 11.4 -> 16.4 |
+
+On the synthetic vowels the median signed rate error falls from about +0.004 Hz to below +0.001 Hz, and the largest rate error from 0.09 to 0.01 Hz (Praat) and from 0.27 to 0.03 Hz (REAPER).
 
 The singing reference is a measurement by another method (RMS-based extent), not a ground truth. Individual singing excerpts change by up to 0.85 Hz and 30 cents; the largest changes are HPS and REAPER contours of excerpts with 2 to 9 complete cycles.
 
@@ -61,7 +67,7 @@ The change on the singing excerpts was examined by repeating the 64 measurements
 
 The half-extent of 2.1.1 was biased upward on real voices because tracker noise switched the cycle model to raw-contour timing in part of the files (correction A1). For the rate, the two independent estimates of the same contour (zero crossings and autocorrelation) differ from each other by a median of 0.03 to 0.06 Hz, so the rate changes are within what the definition of the rate allows.
 
-The primary rate is the mean of the per-cycle rates. With variable periods it exceeds the reciprocal of the mean period by about the squared CV (0.45 % at a rate CV of 6.7 %, the median of the singing excerpts). The new output `FullCycle_Rate_FromMeanPeriod_Hz` gives the reciprocal of the mean period.
+The table of this paragraph was obtained with the mean of the per-cycle rates. That mean exceeds the reciprocal of the mean period by about the squared CV when the periods vary (0.45 % at a rate CV of 6.7 %, the median of the singing excerpts). On 69 synthetic voices with a known number of cycles per second, a cycle-to-cycle period jitter of 10 % / 20 % gave an error of +0.040 / +0.134 Hz for the mean of the rates and +0.016 / +0.022 Hz for the reciprocal of the mean period; both are exact within 0.001 Hz for regular vibrato. From 2.2.0 the primary rate is therefore the reciprocal of the mean period of the complete cycles (`primary_rate_definition = "mean_period"`). The mean of the per-cycle rates remains in `FullCycle_Rate_Hz`, and `primary_rate_definition = "full_cycle"` restores it as the primary rate. The benchmark table above uses the new primary rate.
 
 ## Known limits after the corrections
 
@@ -84,6 +90,7 @@ The primary rate is the mean of the per-cycle rates. With variable periods it ex
 | `tests/audit_2_2_corefm.py` | 21 |
 | `tests/audit_2_2_modulation_shape.py` | 15 |
 | `tests/audit_2_2_amfm_profile.py` | 20 |
+| `tests/audit_2_2_periodicity.py` | 12 |
 
 
 ## Part 1. Cycle model, cycle measures, nonlinear regularity, filters, F0 noise floor
@@ -1018,3 +1025,131 @@ New default `source_filter_amfm_window_periods` = 6.0; help texts for the module
 
 ### D. Change needed in `gui_pyside6_fixed.py` (not edited by this agent)
 See the hand-back message: pass `time_offset_s` to `analyze_source_filter_amfm_from_dynamics`.
+
+
+## Part 6. Experimental: cycle-to-cycle periodicity
+
+**Status: experimental.** This output was added in 2.2.0 next to the existing regularity values. It does not replace or change any of them (checked: with the module switched off, all 470 other summary values of four test files are identical). **It has not been validated against listener judgements.** The numbers below show that it measures what it is defined to measure on synthetic signals; they do not show that it matches perceived regularity.
+
+Module: `vibrato_periodicity.py` (numpy and scipy only). Tests: `tests/audit_2_2_periodicity.py`. Definitions version written to the outputs: `experimental-2.2.0`.
+
+#### Definition
+
+The idea is the one behind the harmonics-to-noise ratio of glottal cycles: a vibrato is regular when each cycle repeats the cycle before it.
+
+1. The F0 track is converted to cents. Unvoiced frames (NaN, or missing frames) split the track into runs when the gap is longer than 0.08 s; shorter gaps are interpolated. Each run is analysed on its own. Contours sampled below 200 Hz are brought to 200 Hz with a cubic spline.
+2. Vibrato rate: peak of the power spectrum of the runs between 2.5 and 10 Hz (after a 2-12 Hz band-pass), then replaced by the median rate of the accepted cycles and the segmentation repeated once. No peak inside the band means no vibrato.
+3. x(t) = contour band-passed between 0.4 and 4 times the vibrato rate (zero phase). This keeps harmonics 1 to 3 of the vibrato waveform and removes pitch drift.
+4. Cycle boundaries b_k = upward zero crossings of the contour band-passed between 0.5 and 1.5 times the vibrato rate. Cycle k is [b_k, b_k+1), duration T_k. Boundaries closer than half a period to a run end are not used.
+5. A cycle is accepted as vibrato when (a) its duration is between 0.5 and 2 times the vibrato period, (b) its half-extent (half peak-to-peak of x in the cycle) is at least 10 cents and at least 0.20 of the median half-extent of the cycles above 10 cents (the convention of the dynamics module), and (c) the envelope of the fundamental band does not fall below half of that threshold anywhere in the cycle (vibrato present throughout the cycle).
+6. For each pair of consecutive accepted cycles (k, k+1) of the same run:
+
+       a = x on [b_k,   b_k   + T_k)     cycle k
+       b = x on [b_k+1, b_k+1 + T_k)     the stretch of the same length that follows it
+       S_raw   = 2<a,b> / (|a|^2 + |b|^2)
+
+       c_k, c_k+1 = cycles k and k+1, each sampled over its own duration (time-normalised)
+       S_warp  = 2<c_k,c_k+1> / (|c_k|^2 + |c_k+1|^2)
+       S_shape = <c_k,c_k+1> / (|c_k| |c_k+1|)
+
+   Every segment is sampled at 32 points and has its own mean removed. The lag of the un-warped comparison is local (T_k, the duration of the first cycle of the pair), not the global period.
+7. Results:
+
+       S                = mean over pairs of S_raw                 (-1 to 1)
+       Index            = 100 * max(S, 0)
+       loss_rate        = mean(S_warp - S_raw)     disappears when the two cycles are time-normalised
+       loss_extent      = mean(S_shape - S_warp)   disappears when their amplitudes are equalised
+       loss_shape_noise = mean(1 - S_shape)        what remains: change of shape, and F0 noise
+       1 - S = loss_rate + loss_extent + loss_shape_noise          (exact, no weights)
+
+   A loss can be slightly negative (order 0.001) through estimation noise; the sum is still exact.
+8. Reported apart, not in the index: rate trend and half-extent trend (slope of a straight line through the cycle values, in % of the mean per second), coverage (duration of the accepted cycles divided by the analysable span, which runs from the first to the last usable boundary of each run), number of vibrato runs (groups of consecutive accepted cycles), number of cycles and of pairs.
+9. No number is given, only a status text, when: no spectral peak; no cycle reaches 10 cents; the oscillation is noise-like (less than half of the power of x lies in the fundamental band); fewer than 3 pairs.
+10. Several selected regions: each region is analysed alone and S and the losses are averaged with the number of pairs as weight (the mean over all pairs). Cycles are never paired across regions, across unvoiced gaps or across an interruption of the vibrato.
+
+#### What it does not depend on (measured, synthetic contours)
+
+| Factor varied | Result |
+|---|---|
+| Periodic sinusoid, rate 4.5 / 5.5 / 6.5 / 7.5 Hz x half-extent 20 / 50 / 150 cents x duration 1.5 / 3 / 6 s x contour rate 50 / 100 / 200 Hz (108 cases) | Index 99.96 to 100.00 |
+| Rate 3 to 9 Hz x contour rate 50 / 100 / 200 Hz x three starting phases (72 cases) | Index 99.81 to 100.00; rate found within 1 % |
+| Periodic non-sinusoidal cycle, second harmonic 0.1 / 0.2 / 0.4 | 100.00 / 99.99 / 99.97 |
+| Double-peaked cycle (third harmonic 0.5); second harmonic 0.9 | above 99.5; above 99.0; one cycle per period in both |
+| Mean F0 110 / 220 / 660 Hz, input in Hz against the same contour in cents | difference below 0.05 |
+| Pitch drift of 50 cents/s under the vibrato | difference below 0.3 |
+| Slow rate drift 5 -> 5.5 / 6 / 7 Hz in 4 s | 99.98 / 99.95 / 99.81 (rate trend +2.3 / +4.4 / +8.3 %/s) |
+| Half-extent ramp 50 -> 30, 50 -> 10, 10 -> 50, 30 -> 50 cents in 4 s | 99.97 / 99.75 / 99.70 / 99.97 (half-extent trend -12 / -32 / +34 / +13 %/s) |
+| Audio (WAV -> Praat -> program) against the true trajectory, 68 files | mean absolute difference of the index 0.40; below 0.15 in every condition without added F0 noise |
+
+#### What it responds to (mean of 5 seeds, true trajectories, 4 s, 5.5 Hz, 50 cents)
+
+| Irregularity (independent from cycle to cycle) | Index | Share of the loss in the expected term |
+|---|---|---|
+| Period jitter 2 / 5 / 10 / 20 % | 99.7 / 98.0 / 92.2 / 76.8 | rate: 88 / 90 / 90 / 88 % |
+| Half-extent variability 10 / 20 / 40 % | 99.6 / 98.6 / 94.2 | extent: 88 / 88 / 85 % |
+| F0 noise 5 / 10 / 20 cents (band-limited to 25 Hz) | 98.8 / 95.2 / 82.8 | shape + noise: 69 / 69 / 71 % |
+
+#### Grid of 69 synthetic files: true trajectory against audio
+
+Truth = the generated cents trajectory analysed directly (200 Hz). Audio = the WAV file analysed by the program in Research Mode with Praat (contour at 100 Hz). Conditions with three seeds are means. Losses are in points (100 x loss).
+
+| Condition | Index truth | Index audio | Rate loss truth | Rate loss audio | Extent loss truth | Extent loss audio | Shape+noise loss truth | Shape+noise loss audio | Pairs | Coverage truth / audio |
+|---|---|---|---|---|---|---|---|---|---|---|
+| base | 100.00 | 99.98 | -0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| ratejit02 | 99.70 | 99.69 | 0.27 | 0.26 | 0.00 | 0.00 | 0.04 | 0.05 | 19 | 1.00 / 1.00 |
+| ratejit05 | 98.12 | 98.14 | 1.68 | 1.67 | 0.00 | 0.00 | 0.19 | 0.19 | 19 | 1.00 / 1.00 |
+| ratejit10 | 92.82 | 92.85 | 6.38 | 6.33 | 0.01 | 0.01 | 0.79 | 0.81 | 19 | 1.00 / 1.00 |
+| ratejit20 | 78.06 | 78.19 | 19.03 | 18.91 | 0.05 | 0.06 | 2.86 | 2.85 | 19 | 1.00 / 1.00 |
+| extjit05 | 99.92 | 99.90 | -0.00 | 0.00 | 0.07 | 0.07 | 0.01 | 0.03 | 19 | 1.00 / 1.00 |
+| extjit10 | 99.67 | 99.66 | -0.00 | -0.00 | 0.30 | 0.30 | 0.04 | 0.05 | 19 | 1.00 / 1.00 |
+| extjit20 | 98.64 | 98.64 | 0.00 | -0.01 | 1.21 | 1.21 | 0.15 | 0.16 | 19 | 1.00 / 1.00 |
+| extjit40 | 94.42 | 94.45 | -0.00 | -0.01 | 4.75 | 4.75 | 0.83 | 0.81 | 19 | 1.00 / 1.00 |
+| noise02 | 99.81 | 99.84 | 0.03 | 0.04 | 0.04 | 0.01 | 0.13 | 0.11 | 19 | 1.00 / 1.00 |
+| noise05 | 98.82 | 99.19 | 0.18 | 0.15 | 0.22 | 0.07 | 0.79 | 0.59 | 19 | 1.00 / 1.00 |
+| noise10 | 95.55 | 97.01 | 0.71 | 0.46 | 0.75 | 0.29 | 2.99 | 2.24 | 19 | 1.00 / 1.00 |
+| noise20 | 84.73 | 89.87 | 2.73 | 1.27 | 2.07 | 1.00 | 10.46 | 7.86 | 19 | 1.00 / 1.00 |
+| ratedrift_5to5.5 | 99.98 | 99.96 | -0.00 | 0.00 | 0.00 | 0.00 | 0.02 | 0.04 | 18 | 1.00 / 1.00 |
+| ratedrift_5to6.0 | 99.95 | 99.92 | 0.02 | 0.03 | 0.00 | 0.01 | 0.03 | 0.04 | 19 | 1.00 / 1.00 |
+| ratedrift_5to7.0 | 99.83 | 99.78 | 0.14 | 0.18 | 0.01 | 0.01 | 0.03 | 0.03 | 21 | 1.00 / 1.00 |
+| extramp_50to50 | 100.00 | 99.98 | -0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| extramp_50to30 | 99.97 | 99.95 | -0.00 | 0.01 | 0.03 | 0.03 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| extramp_50to10 | 99.75 | 99.73 | -0.00 | 0.01 | 0.25 | 0.25 | 0.00 | 0.01 | 19 | 1.00 / 1.00 |
+| extramp_10to50 | 99.70 | 99.68 | -0.00 | 0.00 | 0.30 | 0.30 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| extramp_30to50 | 99.97 | 99.95 | -0.00 | 0.00 | 0.03 | 0.03 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| h2_10 | 100.00 | 99.97 | 0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| h2_20 | 99.99 | 99.96 | 0.01 | 0.03 | 0.00 | 0.00 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| h2_40 | 99.97 | 99.92 | 0.02 | 0.07 | 0.00 | 0.00 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| rate4.5 | 100.00 | 99.98 | -0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.01 | 15 | 1.00 / 1.00 |
+| rate6.5 | 100.00 | 99.97 | -0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.02 | 23 | 1.00 / 1.00 |
+| rate7.5 | 100.00 | 99.97 | -0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.02 | 27 | 1.00 / 1.00 |
+| ext20 | 100.00 | 99.97 | -0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| ext100 | 100.00 | 99.98 | -0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| ext150 | 100.00 | 99.98 | -0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| dur1.5 | 99.96 | 99.88 | -0.04 | 0.01 | 0.00 | 0.00 | 0.07 | 0.11 | 5 | 1.00 / 1.00 |
+| dur2.5 | 99.99 | 99.95 | -0.09 | -0.04 | 0.01 | 0.01 | 0.09 | 0.08 | 11 | 1.00 / 1.00 |
+| dur6.0 | 100.00 | 99.98 | -0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.01 | 30 | 1.00 / 1.00 |
+| f0_440 | 100.00 | 99.99 | -0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 19 | 1.00 / 1.00 |
+| f0_660 | 100.00 | 99.89 | -0.00 | 0.07 | 0.00 | 0.00 | 0.00 | 0.03 | 19 | 1.00 / 1.00 |
+| onset1s | 99.14 | 99.14 | 0.00 | -0.01 | 0.75 | 0.76 | 0.10 | 0.12 | 14 | 0.81 / 0.74 |
+| onset2s | 99.81 | 99.81 | 0.00 | -0.02 | 0.12 | 0.12 | 0.06 | 0.09 | 8 | 0.45 / 0.44 |
+| frag1 | 99.98 | 99.97 | 0.01 | 0.02 | 0.00 | 0.00 | 0.00 | 0.02 | 14 | 0.80 / 0.80 |
+| frag2 | 98.44 | 98.57 | 0.04 | 0.03 | 0.83 | 0.75 | 0.69 | 0.65 | 11 | 0.70 / 0.70 |
+| straight | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | 0 | 0.00 / n/a |
+| am20_inphase | 100.00 | 99.98 | -0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| am20_lag90 | 100.00 | 99.98 | -0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+| am20_anti | 100.00 | 99.98 | -0.00 | 0.01 | 0.00 | 0.00 | 0.00 | 0.02 | 19 | 1.00 / 1.00 |
+
+The straight tone has no audio value because the program stops that file before the research block ("No valid vibrato cycles were found"), as it did before; on the true trajectory the module returns NaN with the status "no_vibrato_detected: half-extent below 10 cents".
+
+#### Known limits
+
+- **Not validated against listener judgements.** No claim is made about perceived regularity, and no label (regular / irregular) is attached to the index.
+- **Low sensitivity to extent variability, by construction.** The similarity of two cycles of the same shape whose sizes differ by a ratio r is 2r/(1+r^2): a 40 % cycle-to-cycle variability of the half-extent costs about 5 points (measured 94.2 to 94.4), 20 % about 1.4 points. The index is mostly an index of timing and shape; extent variability has to be read from the extent loss or from the existing variability values.
+- **F0 noise depends on the pitch tracker.** With 10 and 20 cents of added F0 noise the audio index is higher than the truth index (97.0 against 95.6; 89.9 against 84.7) because the Praat analysis smooths the noise before the module sees it. This is the only condition where audio and truth differ by more than 0.15 points.
+- **Noise is not assigned cleanly.** About 70 % of the loss caused by F0 noise goes to shape + noise; the rest appears as rate loss and extent loss, because noise also moves the zero crossings and the cycle sizes. Similarly about 10 % of the loss of pure period jitter appears as shape + noise.
+- **Cycle-based jitter and shimmer are not reported from these cycles.** They were tested and are biased: the period jitter is underestimated by about 37 % (3.5 % measured for 5.8 % true) because the boundaries come from a band-passed signal, and 20 cents of F0 noise alone produces 18 % of apparent extent shimmer and 4 % of apparent jitter. The program's existing cycle jitter is unchanged.
+- **Short excerpts.** At least 3 pairs are needed, and half a period is discarded at each run end: about 1 s of vibrato at 5.5 Hz is the minimum. With few pairs the value is noisy (1.5 s gives 5 pairs).
+- **Transitions.** The first and last cycle of a vibrato run (onset, release, edges of an interruption) are real changes of extent and shape and are counted when they pass the presence rule: an onset of 0.3 s costs up to 0.9 points in a 4-s excerpt (onset1s 99.1), two interruptions cost 1.4 points (frag2 98.6).
+- **Noise-like oscillation.** F0 noise without vibrato was rejected in all 120 noise-only trials with the final threshold (largest fundamental-band share 0.48, threshold 0.50). A weak vibrato buried in stronger noise (half-extent 15 cents with 20 cents of noise) can be rejected by the same rule; the status text says so.
+- **Vibrato rate range.** Checked for 3 to 9 Hz and contour rates of 50 to 200 Hz. Outside the 2.5-10 Hz search band no value is given.
+- **Trends** are straight-line fits over the accepted cycles; on short or interrupted excerpts they are rough (dur1.5: +2 to +3 %/s for a constant rate).
