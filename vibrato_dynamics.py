@@ -2177,6 +2177,105 @@ def _extract_core_tracks_2_2(
     }
 
 
+def _vibrato_present_mask(tracks: Dict[str, np.ndarray | float | int | bool]) -> np.ndarray:
+    """Samples whose half-extent is at or above the presence threshold
+    (all False when the excerpt has no vibrato)."""
+    extent = _as_float_array(tracks["dynamic_extent_cents"])
+    threshold = float(tracks.get("presence_threshold_cents", np.nan))
+    if not bool(tracks.get("vibrato_detected", False)) or not np.isfinite(threshold):
+        return np.zeros(extent.size, dtype=bool)
+    return np.isfinite(extent) & (extent >= threshold)
+
+
+def _amplitude_component_2_2(
+    amplitude_rms_db: np.ndarray,
+    vibrato_component: np.ndarray,
+    trim: int,
+    fs: float,
+    opts: Dict[str, float | str | bool],
+    post_bp_window: int,
+) -> np.ndarray:
+    """Vibrato-band component of the RMS level (dB), one voiced segment at a time.
+
+    For every segment of the vibrato component the level series, without
+    the ``trim`` samples at each end, is extended by linear prediction,
+    de-trended with the slow reference filter, band-passed and smoothed
+    exactly like the pitch, then cropped.  NaN elsewhere.
+    """
+    level = _as_float_array(amplitude_rms_db)
+    comp = _as_float_array(vibrato_component)
+    n = min(level.size, comp.size)
+    out = np.full(level.size, np.nan, dtype=float)
+    n_pad = int(round(float(opts.get("edge_extension_s", 1.0)) * fs))
+    order = int(opts.get("edge_extension_ar_order", 24))
+    for s, e in _contiguous_true_runs(np.isfinite(comp[:n])):
+        s2, e2 = s + int(trim), e - int(trim)
+        if (e2 - s2 + 1) < 8:
+            continue
+        seg = level[s2:e2 + 1]
+        if np.sum(np.isfinite(seg)) < 8:
+            continue
+        seg = _nan_interp_1d(seg)
+        ext, pad_l, _ = _extend_for_filtering(seg, n_pad, order, fs)
+        resid = ext - _reference_log2_line(ext, fs, opts)
+        band = _butter_filter(
+            resid, fs=fs,
+            cutoff=(float(opts["bandpass_low_hz"]), float(opts["bandpass_high_hz"])),
+            kind="band", order=int(opts["bandpass_order"]), preserve_nans=True,
+        )
+        band = _safe_savgol(band, post_bp_window, int(opts["post_bandpass_savgol_polyorder"]))
+        out[s2:e2 + 1] = band[pad_l:pad_l + seg.size]
+    return out
+
+
+def _amfm_phase_metrics_2_2(
+    fm_phase_rad: Optional[np.ndarray],
+    am_component: Optional[np.ndarray],
+    usable: np.ndarray,
+    n_pad: int,
+    order: int,
+    fs: float,
+) -> Dict[str, float | str]:
+    """AM/FM phase lag and phase-locking value (2.2.0).
+
+    The FM phase is the analytic phase already computed on the extended
+    vibrato component.  The AM phase is computed per segment on the AM
+    component extended by linear prediction, so the circular Hilbert
+    transform does not distort the ends.  Lag = angle of the mean of
+    exp(i (phase_FM - phase_AM)) over the usable samples (positive: AM
+    after FM); PLV = modulus of that mean.
+    """
+    not_available = {
+        "amfm_phase_lag_rad": np.nan,
+        "amfm_phase_lag_degrees": np.nan,
+        "amfm_phase_locking_value": np.nan,
+        "amfm_phase_stability_label": "not_available",
+    }
+    if fm_phase_rad is None or am_component is None:
+        return not_available
+    fm_phase = _as_float_array(fm_phase_rad)
+    am = _as_float_array(am_component)
+    n = min(fm_phase.size, am.size, len(usable))
+    am_phase = np.full(n, np.nan, dtype=float)
+    for s, e in _contiguous_true_runs(np.isfinite(am[:n])):
+        if (e - s + 1) < 8:
+            continue
+        ext, pad_l, _ = _extend_for_filtering(am[s:e + 1], n_pad, order, fs)
+        am_phase[s:e + 1] = np.angle(hilbert(ext))[pad_l:pad_l + (e - s + 1)]
+    valid = np.asarray(usable[:n], dtype=bool) & np.isfinite(fm_phase[:n]) & np.isfinite(am_phase)
+    if np.sum(valid) < 10:
+        return not_available
+    mean_vector = np.mean(np.exp(1j * (fm_phase[:n][valid] - am_phase[valid])))
+    lag_rad = float(np.angle(mean_vector))
+    plv = float(np.abs(mean_vector))
+    return {
+        "amfm_phase_lag_rad": lag_rad,
+        "amfm_phase_lag_degrees": float(np.degrees(lag_rad)),
+        "amfm_phase_locking_value": plv,
+        "amfm_phase_stability_label": _phase_label_from_plv(plv),
+    }
+
+
 def extract_vibrato_dynamics(
     times: np.ndarray,
     pitch_hz: np.ndarray,
@@ -2209,7 +2308,15 @@ def extract_vibrato_dynamics(
     t_uniform = out["times_uniform"]
     vibrato_component = out["vibrato_component_cents"]
 
-    # Optional observed RMS-envelope FM/AM coupling track (unchanged).
+    # Optional observed RMS-envelope FM/AM coupling track.
+    # 2.2.0: the AM component is treated like the FM tracks.  The RMS level
+    # at the very ends of a segment (truncated RMS window, fade of the
+    # recording) is left out before filtering, the series is extended by
+    # linear prediction before the zero-phase filters, the slow level is
+    # removed with the same linear low-pass reference as the pitch (2.1.x:
+    # rolling median, unpadded filters; the edge transients reached 5 SD and
+    # entered r, lag and PLV), and the statistics use only the samples
+    # where vibrato is present.
     amplitude_rms_db = None
     amplitude_component_db = None
     coupling_r = np.nan
@@ -2224,19 +2331,19 @@ def extract_vibrato_dynamics(
             window_ms=float(opts["rms_window_ms"]),
             floor_db=float(opts["rms_floor_db"]),
         )
-        amp_ref = _rolling_nanmedian(amplitude_rms_db, _window_samples_from_s(float(opts["reference_window_s"]), fs=fs, minimum=5))
-        amp_resid = amplitude_rms_db - amp_ref
-        amplitude_component_db = _butter_filter(
-            amp_resid, fs=fs,
-            cutoff=(float(opts["bandpass_low_hz"]), float(opts["bandpass_high_hz"])),
-            kind="band", order=int(opts["bandpass_order"]), preserve_nans=True,
-        )
-        amplitude_component_db = _safe_savgol(amplitude_component_db, post_bp_window, int(opts["post_bandpass_savgol_polyorder"]))
-        coupling_r = _pearsonr_safe(vibrato_component, amplitude_component_db)
-        from vibrato_source_filter_amfm import am_lag_after_fm_s
-        coupling_lag_s = am_lag_after_fm_s(vibrato_component, amplitude_component_db, fs, max_lag_s=0.25)
-        if np.isfinite(coupling_r):
-            coupling_label = _label_fmam_correlation(coupling_r)
+        amplitude_component_db = _amplitude_component_2_2(
+            amplitude_rms_db, vibrato_component, int(out["edge_trim_samples"]), fs, opts, post_bp_window)
+
+        present = _vibrato_present_mask(out)
+        usable = present & np.isfinite(vibrato_component) & np.isfinite(amplitude_component_db)
+        if np.sum(usable) >= 10:
+            fm_used = np.where(usable, vibrato_component, np.nan)
+            am_used = np.where(usable, amplitude_component_db, np.nan)
+            coupling_r = _pearsonr_safe(fm_used, am_used)
+            from vibrato_source_filter_amfm import am_lag_after_fm_s
+            coupling_lag_s = am_lag_after_fm_s(fm_used, am_used, fs, max_lag_s=0.25)
+            if np.isfinite(coupling_r):
+                coupling_label = _label_fmam_correlation(coupling_r)
 
     out.update({
         "amplitude_rms_db": amplitude_rms_db,
@@ -4226,11 +4333,13 @@ def analyze_vibrato_dynamics(
             active_energy_threshold=float(opts["phase_active_energy_threshold"]),
         )
 
-    amfm_phase_metrics = _compute_amfm_phase_metrics(
-        fm_component=dyn["vibrato_component_cents"] if vibrato_detected else None,
+    amfm_phase_metrics = _amfm_phase_metrics_2_2(
+        fm_phase_rad=dyn["vibrato_phase_rad"] if vibrato_detected else None,
         am_component=dyn["amplitude_component_db"],
-        modulation_energy=np.where(present, 1.0, 0.0),
-        active_energy_threshold=0.5,
+        usable=present,
+        n_pad=int(round(float(opts.get("edge_extension_s", 1.0)) * fs)),
+        order=int(opts.get("edge_extension_ar_order", 24)),
+        fs=fs,
     )
 
     finite_t = t[np.isfinite(t)]

@@ -140,6 +140,8 @@ RESEARCH_PROFILE_DEFAULTS: Dict[str, float | str | bool] = {
     # compatibility, no longer used), which did not scale with the size of
     # the series or with the duration.
     "monotonic_min_relative_change": 0.20,
+    # Edge extremum kept only if its swing is at least this share of the next one.
+    "edge_extremum_min_swing_ratio": 0.6,
 
     # ---- new independent intended-middle-line settings for rHE ----
     "intended_midline_window_cycles": 9,
@@ -618,11 +620,12 @@ def _build_peak_trough_midline(
     if peak_t.size < 2 or trough_t.size < 2:
         raise ValueError("Too few valid peaks/troughs for intended middle line.")
 
-    upper_interp = PchipInterpolator(peak_t, peak_y, extrapolate=True)
-    lower_interp = PchipInterpolator(trough_t, trough_y, extrapolate=True)
+    upper_interp = PchipInterpolator(peak_t, peak_y, extrapolate=False)
+    lower_interp = PchipInterpolator(trough_t, trough_y, extrapolate=False)
 
-    upper_env = np.asarray(upper_interp(t_uniform), dtype=float)
-    lower_env = np.asarray(lower_interp(t_uniform), dtype=float)
+    # held at the end values outside the extrema (no extrapolation)
+    upper_env = np.asarray(upper_interp(np.clip(t_uniform, peak_t[0], peak_t[-1])), dtype=float)
+    lower_env = np.asarray(lower_interp(np.clip(t_uniform, trough_t[0], trough_t[-1])), dtype=float)
     midline = 0.5 * (upper_env + lower_env)
 
     return upper_env, lower_env, midline
@@ -793,6 +796,28 @@ def _prepare_cycle_domain_series(
         vib_valid,
     )
 
+    # 2.2.0: an extremum at either end whose swing to its neighbour is less
+    # than edge_extremum_min_swing_ratio of the next swing (values of the
+    # unfiltered contour) is not a vibrato extremum. It is typically the
+    # pre- or post-ringing of the band-pass at a vibrato onset or offset
+    # from a straight tone (the "trough" sits on the straight tone) and it
+    # produced a first half-cycle of half the true extent.
+    contour_valid = contour_cents[valid]
+    edge_ratio = float(opts.get("edge_extremum_min_swing_ratio", 0.6))
+    kept = extrema_idx_valid
+    for first in (True, False):
+        if kept.size >= 4 and edge_ratio > 0:
+            a, b, c = (kept[0], kept[1], kept[2]) if first else (kept[-1], kept[-2], kept[-3])
+            swing_edge = abs(contour_valid[b] - contour_valid[a])
+            swing_next = abs(contour_valid[c] - contour_valid[b])
+            if swing_next > 0 and swing_edge < edge_ratio * swing_next:
+                kept = kept[1:] if first else kept[:-1]
+    removed = set(int(i) for i in extrema_idx_valid) - set(int(i) for i in kept)
+    if removed:
+        extrema_idx_valid = kept
+        peaks_idx_valid = np.asarray([i for i in peaks_idx_valid if int(i) not in removed], dtype=int)
+        troughs_idx_valid = np.asarray([i for i in troughs_idx_valid if int(i) not in removed], dtype=int)
+
     if extrema_idx_valid.size < 7:
         raise TooFewCyclesError("Too few vibrato extrema were detected for Research Profile Analysis.")
 
@@ -863,11 +888,17 @@ def _prepare_cycle_domain_series(
     if peak_t.size < 2 or trough_t.size < 2:
         raise TooFewCyclesError("Too few valid peaks/troughs to build intended middle line.")
 
-    upper_env_interp = PchipInterpolator(peak_t, peak_y, extrapolate=True)
-    lower_env_interp = PchipInterpolator(trough_t, trough_y, extrapolate=True)
+    # 2.2.0: outside the first / last detected extremum each envelope is held
+    # at its end value. The cubic extrapolation used before diverged where
+    # there is no vibrato (for 1 s of straight tone before the vibrato the
+    # middle line reached thousands of cents, the reference pitch 41 Hz
+    # instead of 220 Hz, and the rHE of the first half-cycles was biased
+    # through the smoothing of the middle line).
+    upper_env_interp = PchipInterpolator(peak_t, peak_y, extrapolate=False)
+    lower_env_interp = PchipInterpolator(trough_t, trough_y, extrapolate=False)
 
-    upper_env_cents = np.asarray(upper_env_interp(t_uniform), dtype=float)
-    lower_env_cents = np.asarray(lower_env_interp(t_uniform), dtype=float)
+    upper_env_cents = np.asarray(upper_env_interp(np.clip(t_uniform, peak_t[0], peak_t[-1])), dtype=float)
+    lower_env_cents = np.asarray(lower_env_interp(np.clip(t_uniform, trough_t[0], trough_t[-1])), dtype=float)
 
     intended_midline_cents_uniform = 0.5 * (upper_env_cents + lower_env_cents)
 
@@ -884,6 +915,21 @@ def _prepare_cycle_domain_series(
         midline_window,
         2,
     )
+
+    # 2.2.0: before the first and after the last extremum there are no
+    # envelopes. There the middle line is the rolling median of the contour
+    # itself (window reference_window_s), cross-faded over 0.1 s, so a
+    # straight tone before the vibrato lies on the middle line.
+    t_first = float(min(peak_t[0], trough_t[0]))
+    t_last = float(max(peak_t[-1], trough_t[-1]))
+    slow = _rolling_nanmedian(
+        contour_cents, _window_samples_from_s(float(opts["reference_window_s"]), fs=fs, force_odd=True, minimum=5))
+    fade = 0.1
+    w_env = np.clip(1.0 - np.maximum(t_first - t_uniform, t_uniform - t_last) / fade, 0.0, 1.0)
+    use = np.isfinite(slow)
+    intended_midline_cents_uniform = np.where(
+        use, w_env * intended_midline_cents_uniform + (1.0 - w_env) * np.where(use, slow, 0.0),
+        intended_midline_cents_uniform)
 
     reference_pitch_hz = note_ref_hz * (2.0 ** (intended_midline_cents_uniform / 1200.0))
 
@@ -2666,6 +2712,21 @@ def plot_research_profile_panel(
         ax1.axvspan(float(tu[-1]) - edge, float(tu[-1]), color="#94a3b8", alpha=0.14, linewidth=0, zorder=0)
     _style_card_axis(ax1, "F0 contour and detected extrema", xlabel="Time (s)",
                      ylabel="Cents re. local middle line")
+    # The y axis follows the vibrato: 1.3 x the largest excursion between the
+    # first and last extremum (or the 99th percentile of the whole trace if
+    # larger). A portamento outside the vibrato cannot flatten the display.
+    cc = np.asarray(result.centered_cents, dtype=float)
+    if result.extrema_idx.size >= 2 and np.any(np.isfinite(cc)):
+        i0, i1 = int(result.extrema_idx[0]), int(result.extrema_idx[-1])
+        inside = np.abs(cc[i0:i1 + 1])
+        inside = inside[np.isfinite(inside)]
+        if inside.size:
+            lim = 1.3 * max(float(np.max(inside)), float(np.nanpercentile(np.abs(cc), 99.0)) / 1.3, 5.0)
+            lim = min(lim, 3.0 * 1.3 * float(np.max(inside)) + 5.0)
+            ax1.set_ylim(-lim, lim)
+            if float(np.nanmax(np.abs(cc))) > lim:
+                ax1.text(0.99, 0.02, "contour continues beyond the axis", transform=ax1.transAxes,
+                         ha="right", va="bottom", fontsize=7.6, color="#b7c9e6")
     below_legend(ax1, 3)
 
     # ------------------------------------------------------------------

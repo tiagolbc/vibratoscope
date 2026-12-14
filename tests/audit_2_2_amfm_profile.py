@@ -415,6 +415,32 @@ def test_d16_cycle_counts_are_full_cycles():
     assert float(df["NumHalfCycles"].iloc[0]) == 2 * float(df["NumCycles"].iloc[0])
 
 
+def test_straight_tone_before_vibrato():
+    """1 s of straight tone, then a perfect 5.5 Hz / 50 cent vibrato (third pass).
+
+    2.2.0 before this fix: the peak/trough envelopes were extrapolated into
+    the straight tone (middle line thousands of cents away, reference pitch
+    41 Hz), and the band-pass pre-ringing gave a first half-cycle of 25 cents.
+    """
+    t = np.arange(0.0, 4.0 + 1e-9, 0.005)
+    c = np.where(t >= 1.0, 50.0 * np.sin(2 * np.pi * 5.5 * (t - 1.0)), 0.0)
+    r = _profile(t, 220.0 * 2.0 ** (c / 1200.0))
+    flat = r.times_uniform < 0.9
+    _check(float(np.max(np.abs(r.centered_cents[flat]))), 0.0, 1.0, "contour re. middle line in the straight tone")
+    _check(float(np.max(np.abs(r.reference_pitch_hz[flat] - 220.0))), 0.0, 0.2, "reference pitch in the straight tone")
+    _check(float(np.nanmax(np.abs(r.centered_cents))), 49.0, 51.0, "largest excursion re. middle line")
+    _check(float(r.hoe_cents[0]), 49.5, 50.5, "first half-cycle HoE")
+    _check(float(np.min(r.rhe_cents)), 49.5, 50.5, "smallest rHE")
+    _check(r.full_mean_hoe_cents, 49.9, 50.1, "mean HoE")
+    _check(r.full_mean_rhe_cents, 49.9, 50.1, "mean rHE")
+    _check(float(r.times_uniform[r.extrema_idx[0]]), 1.03, 1.06, "first extremum time")
+    assert r.profile_label == "steady_plateau_excerpt" and r.qc_flags == [], (r.profile_label, r.qc_flags)
+    # a vibrato that starts at t = 0 keeps its edge half-cycles
+    t2, f02 = _contour(dur=4.0)
+    r2 = _profile(t2, f02)
+    assert r2.hoe_cents.size == 43, r2.hoe_cents.size
+
+
 def test_shapes_and_scaling_thresholds():
     shapes = {
         "monotonic_increase": [lambda u: (20 + 60 * u) / 50, lambda u: (40 + 20 * u) / 50],
@@ -452,6 +478,7 @@ def main():
         test_d14_cv_hoe_not_inflated_by_glide,
         test_d15_cv_rate_from_non_overlapping_cycles,
         test_d16_cycle_counts_are_full_cycles,
+        test_straight_tone_before_vibrato,
         test_shapes_and_scaling_thresholds,
         test_figure_renders,
     ]

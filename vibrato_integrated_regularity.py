@@ -1715,6 +1715,10 @@ INTEGRATED_2_2_DEFAULTS: Dict[str, float | str | bool] = {
     # AM/FM phase locking is reported only when the AM component of the RMS
     # envelope has at least this standard deviation (dB) where vibrato is present.
     "am_min_sd_db": 0.10,
+    # The AM component (band-passed RMS level) carries filter start-up at
+    # the ends of each run of vibrato; this much is left out at each end
+    # when its SD is measured and when it is drawn.
+    "am_edge_trim_s": 0.25,
     # Fewest samples with vibrato needed for the whole-excerpt CVs.
     "min_present_samples": 20,
     # Variability is measured about a slow trend: a local straight line over
@@ -1732,6 +1736,25 @@ DUPLICATE_KEYS_NOTE = (
     "Integrated_Component_RollingConsistency = Integrated_RollingMeanConsistencyIndex = "
     "100 - Integrated_RollingMeanInstabilityIndex."
 )
+
+
+def inner_mask(mask: np.ndarray, times: np.ndarray, edge_s: float) -> np.ndarray:
+    """``mask`` without the first and last ``edge_s`` seconds of each run of True."""
+    mask = np.asarray(mask, dtype=bool)
+    t = _as_float_array(times)
+    out = np.zeros(mask.size, dtype=bool)
+    if mask.size == 0 or t.size != mask.size:
+        return mask.copy()
+    start = None
+    for i in range(mask.size + 1):
+        inside = i < mask.size and mask[i]
+        if inside and start is None:
+            start = i
+        elif not inside and start is not None:
+            seg = slice(start, i)
+            out[seg] = (t[seg] >= t[start] + edge_s) & (t[seg] <= t[i - 1] - edge_s)
+            start = None
+    return out
 
 
 def label_core_fm(index: float, vibrato_detected: bool = True) -> str:
@@ -2131,7 +2154,7 @@ def _analyze_integrated_2_2(
     am_sd_db = np.nan
     am_measurable = False
     if amplitude_component_arr is not None and vibrato_detected:
-        am_ok = present & np.isfinite(amplitude_component_arr)
+        am_ok = inner_mask(present, t, float(opts["am_edge_trim_s"])) & np.isfinite(amplitude_component_arr)
         if np.sum(am_ok) >= 10:
             am_sd_db = float(np.nanstd(amplitude_component_arr[am_ok]))
             am_measurable = bool(am_sd_db >= float(opts["am_min_sd_db"]))
@@ -3051,11 +3074,13 @@ def plot_integrated_regularity_panel(
                  linewidth=2.5, label="Rolling consistency", zorder=4)
         ax2.plot(result.rolling_centers_s, result.rolling_instability_index, color=palette["warning"],
                  linewidth=1.8, alpha=0.9, label="Rolling instability (100 - consistency)", zorder=5)
-        ax2.text(0.03, 0.06,
-                 f"Window {_fmt(result.rolling_window_s, 2)} s, step {_fmt(result.rolling_step_s, 2)} s; "
-                 f"mean consistency {_fmt(result.rolling_mean_consistency_index, 1)}",
-                 transform=ax2.transAxes, ha="left", va="bottom", fontsize=7.6, color="#dbeafe")
-        _style_legend(ax2.legend(loc="center left", fontsize=7.5))
+        # Window, step and mean go in the legend title, clear of both traces.
+        leg2 = ax2.legend(
+            loc="center left", fontsize=7.5, title_fontsize=7.5,
+            title=(f"Window {_fmt(result.rolling_window_s, 2)} s, step {_fmt(result.rolling_step_s, 2)} s; "
+                   f"mean consistency {_fmt(result.rolling_mean_consistency_index, 1)}"))
+        leg2.get_title().set_color("#dbeafe")
+        _style_legend(leg2)
     else:
         no_data(ax2, "Rolling analysis not available")
     ax2.set_ylim(0, 105)
@@ -3074,15 +3099,16 @@ def plot_integrated_regularity_panel(
             ax3.fill_between(t, 0, np.where(result.stable_mask, 1.0, np.nan), color=palette["rolling"],
                              alpha=0.20, label="Stable samples", zorder=1)
         ax3.plot(t, score, color=palette["stability"], linewidth=2.3,
-                 label="Closeness of extent and rate to the stable core", zorder=4)
+                 label="Closeness to the stable core", zorder=4)
         _style_legend(ax3.legend(loc="upper right", fontsize=7.5))
     phase_text = (
         f"Phase-slip continuity: {_fmt(result.phase_continuity_index, 1)}\n"
-        f"Phase slips: {result.phase_slip_count}   slip fraction: {_fmt(result.phase_slip_fraction, 3)}"
+        f"Phase slips: {result.phase_slip_count}\n"
+        f"Slip fraction: {_fmt(result.phase_slip_fraction, 3)}"
     )
     ax3.text(0.03, 0.965, phase_text, transform=ax3.transAxes, ha="left", va="top", fontsize=7.8,
              color="#dbeafe", linespacing=1.3)
-    ax3.set_ylim(-0.02, 1.36)
+    ax3.set_ylim(-0.02, 1.42)
     ax3.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
     _style_card_axis(ax3, "Stable core and phase slips", xlabel="Time (s)", ylabel="Score (0-1)")
     if x_limits:
@@ -3135,7 +3161,10 @@ def plot_integrated_regularity_panel(
               and len(result.amplitude_component_db) == n and result.vibrato_component_cents.size == n)
     if has_am:
         fm = np.where(trusted, np.asarray(result.vibrato_component_cents, dtype=float), np.nan)
-        am = np.where(trusted, np.asarray(result.amplitude_component_db, dtype=float), np.nan)
+        # The AM component is drawn (and its SD measured) without the first
+        # and last 0.25 s of each run, where its band-pass has not settled.
+        am_drawn = inner_mask(trusted, t, float(INTEGRATED_2_2_DEFAULTS["am_edge_trim_s"])) if is22 else trusted
+        am = np.where(am_drawn, np.asarray(result.amplitude_component_db, dtype=float), np.nan)
         ax5.plot(t, fm, color=palette["phase"], linewidth=1.8, label="FM component (cents, left axis)", zorder=3)
         fm_lim = 1.25 * float(np.nanmax(np.abs(fm))) if np.any(np.isfinite(fm)) else 1.0
         ax5.set_ylim(-max(fm_lim, 1.0), max(fm_lim, 1.0))

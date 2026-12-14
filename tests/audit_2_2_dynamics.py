@@ -452,6 +452,67 @@ def test_periodic_second_harmonic_is_not_interrupted():
 
 
 # ---------------------------------------------------------------------------
+# Third round: AM component treated like the FM tracks
+# ---------------------------------------------------------------------------
+
+def _am_tone(cents_fn, am_lag_s=0.0, depth=0.2, dur=4.0, sr=16000):
+    """Sine carrier following cents_fn, amplitude 1 + depth * (FM waveform delayed by am_lag_s), 30 ms fades."""
+    ta = np.arange(int(dur * sr)) / sr
+    cents = cents_fn(ta)
+    y = np.sin(2 * np.pi * np.cumsum(_hz(cents)) / sr)
+    y = y * (1.0 + depth * cents_fn(ta - am_lag_s) / 50.0)
+    k = int(0.03 * sr)
+    y[:k] *= np.linspace(0, 1, k)
+    y[-k:] *= np.linspace(1, 0, k)
+    t = _grid(dur - 0.02, 0.005) + 0.01
+    return t, _hz(cents_fn(t)), 0.5 * y, sr
+
+
+def test_am_component_edges_and_coupling_statistics():
+    sine = lambda x: 50.0 * np.sin(2 * np.pi * 5.5 * x)
+    period = 1.0 / 5.5
+    # AM exactly in phase with FM.  First 2.2.0 version on the grid file am20_inphase: r = 0.89,
+    # with spikes of 5 SD at both ends of the AM component.
+    t, f0, y, sr = _am_tone(sine)
+    r = vd.analyze_vibrato_dynamics(t, f0, audio_signal=y, sr=sr)
+    _check(r.amplitude_coupling_r, 0.99, 1.0, "FM-AM r, AM in phase")
+    _check(r.amplitude_coupling_lag_s, -0.003, 0.003, "AM lag, AM in phase")
+    _check(r.amfm_phase_lag_degrees, -3.0, 3.0, "AM/FM phase lag, AM in phase")
+    _check(r.amfm_phase_locking_value, 0.99, 1.0, "PLV, AM in phase")
+    am = np.asarray(r.amplitude_component_db, dtype=float)
+    trim = int(round(r.edge_trim_s * 100))
+    assert np.all(np.isnan(am[:trim])) and np.all(np.isnan(am[-trim:])), "AM component must be trimmed at the edges"
+    z = (am - np.nanmean(am)) / np.nanstd(am)
+    _check(np.nanmax(np.abs(z)), 1.2, 1.8, "largest |z| of the AM component (a sinusoid peaks at 1.41)")
+    # AM a quarter cycle after FM, and in antiphase.
+    t, f0, y, sr = _am_tone(sine, am_lag_s=0.25 * period)
+    r = vd.analyze_vibrato_dynamics(t, f0, audio_signal=y, sr=sr)
+    _check(r.amplitude_coupling_r, -0.06, 0.06, "FM-AM r, AM 90 degrees after FM")
+    _check(r.amplitude_coupling_lag_s, 0.25 * period - 0.004, 0.25 * period + 0.004, "AM lag, 90 degrees (45.5 ms)")
+    _check(r.amfm_phase_lag_degrees, 87.0, 93.0, "AM/FM phase lag, 90 degrees")
+    _check(r.amfm_phase_locking_value, 0.99, 1.0, "PLV, 90 degrees")
+    t, f0, y, sr = _am_tone(sine, am_lag_s=0.5 * period)
+    r = vd.analyze_vibrato_dynamics(t, f0, audio_signal=y, sr=sr)
+    _check(r.amplitude_coupling_r, -1.0, -0.99, "FM-AM r, AM in antiphase")
+    _check(abs(r.amfm_phase_lag_degrees), 177.0, 180.0, "AM/FM phase lag, antiphase")
+    # Vibrato (and its AM) starts after 1 s of straight tone: statistics over the vibrato only.
+    onset = lambda x: 50.0 * np.clip((x - 1.0) / 0.3, 0, 1) * np.sin(2 * np.pi * 5.5 * x)
+    t, f0, y, sr = _am_tone(onset)
+    r = vd.analyze_vibrato_dynamics(t, f0, audio_signal=y, sr=sr)
+    _check(r.amplitude_coupling_r, 0.99, 1.0, "FM-AM r with a straight first second")
+    _check(r.amfm_phase_locking_value, 0.99, 1.0, "PLV with a straight first second")
+    # No vibrato: amplitude modulation alone gives no FM-AM statistics.
+    ta = np.arange(int(4.0 * 16000)) / 16000.0
+    y = 0.5 * (1.0 + 0.2 * np.sin(2 * np.pi * 5.5 * ta)) * np.sin(2 * np.pi * F0 * ta)
+    t = _grid(3.98, 0.005) + 0.01
+    r = vd.analyze_vibrato_dynamics(t, _hz(np.random.default_rng(0).normal(0, 1.0, t.size)), audio_signal=y, sr=16000)
+    assert not r.vibrato_detected
+    assert np.isnan(r.amplitude_coupling_r) and np.isnan(r.amplitude_coupling_lag_s)
+    assert np.isnan(r.amfm_phase_locking_value) and r.amplitude_coupling_label == "not_available"
+    assert r.amfm_phase_stability_label == "not_available"
+
+
+# ---------------------------------------------------------------------------
 # Lesser observations
 # ---------------------------------------------------------------------------
 
@@ -557,6 +618,7 @@ def main():
         test_d16_frame_hop_compensation,
         test_d17_feedback_uses_time_from_roi_start,
         test_periodic_second_harmonic_is_not_interrupted,
+        test_am_component_edges_and_coupling_statistics,
         test_rfc_central_difference_bias,
         test_edge_trimming_and_track_accuracy,
         test_centred_period_average,
