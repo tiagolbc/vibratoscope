@@ -1600,12 +1600,12 @@ def plot_source_filter_amfm_panel(
     c_fm, c_obs, c_pred, c_res = "#38d8ff", "#ffb703", "#5ee27a", "#ff7a70"
 
     fig = plt.figure(figsize=(15.5, 10.8), facecolor=bg)
-    gs = GridSpec(2, 2, figure=fig, left=0.065, right=0.965, top=0.885, bottom=0.105, wspace=0.24, hspace=0.36)
-    fig.text(0.5, 0.965, "Experimental Source-filter AM/FM Analysis", ha="center", va="top", fontsize=20, fontweight="bold", color=fg)
+    gs = GridSpec(2, 2, figure=fig, left=0.065, right=0.965, top=0.865, bottom=0.105, wspace=0.24, hspace=0.38)
+    fig.text(0.5, 0.985, "Experimental Source-filter AM/FM Analysis", ha="center", va="top", fontsize=20, fontweight="bold", color=fg)
     if filename:
         import os as _os
-        fig.text(0.5, 0.925, _os.path.basename(str(filename)), ha="center", va="top", fontsize=10.5, color=sub)
-    fig.text(0.035, 0.972, "VibratoScope", ha="left", va="top", fontsize=12.5, fontweight="bold", color="#dbeafe")
+        fig.text(0.5, 0.940, _os.path.basename(str(filename)), ha="center", va="top", fontsize=10.5, color=sub)
+    fig.text(0.035, 0.985, "VibratoScope", ha="left", va="top", fontsize=12.5, fontweight="bold", color="#dbeafe")
 
     def style(ax, title, xlabel=None, ylabel=None):
         ax.set_facecolor(panel)
