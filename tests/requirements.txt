@@ -1,0 +1,10 @@
+# What the checks import. The interface (PySide6) and the recorder are not needed.
+numpy
+pandas
+scipy
+matplotlib
+librosa
+soundfile
+praat-parselmouth
+pytest
+music==2.6.1

@@ -81,6 +81,13 @@ python tests/audit_2_2_amfm_profile.py       # 20 checks
 python tests/audit_2_2_periodicity.py        # 12 checks (experimental periodicity index)
 ```
 
+`tests/test_audio_to_vibrato.py` starts from sound instead of an ideal contour: each pitch method, followed by the cycle analysis, has to recover the rate and extent of a rendered vibrato. To run everything with `pytest`, as GitHub Actions does at each push and pull request:
+
+```bash
+python -m pip install -r tests/requirements.txt
+python -m pytest
+```
+
 All checks use synthetic signals with known rate, extent and shape. Further outputs are in `VALIDATION_RESULTS.csv` and `CORRECTIONS_AND_VALIDATION.md`.
 
 ## Installers
