@@ -3,6 +3,7 @@
 import os
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.ticker import MaxNLocator, ScalarFormatter
 import librosa
 import librosa.display
 import parselmouth
@@ -65,6 +66,28 @@ def _format_entropy_value(value):
     return "NaN"
 
 
+# Upper limit of the first view when F0 is drawn on the spectrogram axis
+VIEW_HARMONICS = 6.0
+VIEW_MIN_TOP_HZ = 1000.0
+
+
+def _spectrogram_view_top(pitch_hz, max_freq):
+    """Upper limit (Hz) of the first view: six times the median F0.
+
+    On a 0-5000 Hz axis a vibrato of 50 cents at C4 is less than 2 pixels
+    high. Six harmonics keep the vibrato visible, in the same proportion for
+    low and high notes, next to the harmonics used to check the contour. The
+    limit is at least 1000 Hz, never cuts the contour, and never exceeds
+    ``max_freq``. The rest of the spectrogram is reached by zooming out.
+    """
+    pitch_hz = _as_float_array(pitch_hz)
+    pitch_hz = pitch_hz[np.isfinite(pitch_hz) & (pitch_hz > 0)]
+    if pitch_hz.size == 0:
+        return float(max_freq)
+    top = max(VIEW_MIN_TOP_HZ, VIEW_HARMONICS * float(np.median(pitch_hz)), 1.15 * float(np.max(pitch_hz)))
+    return float(min(float(max_freq), top))
+
+
 ########################################
 # PLOTTING FUNCTIONS
 ########################################
@@ -82,9 +105,16 @@ def plot_spectrogram(
     vmax=0,
     max_freq=5000,
     pitch_ylim=(50, 1000),
+    shared_f0_axis=True,
 ):
     """
     Plot the selected spectrogram type with optional F0 overlay.
+
+    With ``shared_f0_axis=True`` (2.2.1, C27) the F0 contour is drawn on the
+    frequency axis of the spectrogram, so a correct contour lies on the first
+    harmonic and one on another harmonic is seen as such. ``False`` restores
+    the separate F0 axis on the right, scaled to ``pitch_ylim``, of earlier
+    versions. Values outside ``pitch_ylim`` are not drawn in either case.
     """
     ax.clear()
     _safe_remove_pitch_axis(ax)
@@ -197,8 +227,33 @@ def plot_spectrogram(
         )
         ax.set_ylim(fmin_cqt, max_cqt)
 
-    # Overlay pitch contour on secondary axis
-    if len(times_valid) > 0 and len(pitch_valid) > 0:
+    # Overlay pitch contour on the frequency axis of the spectrogram
+    if shared_f0_axis:
+        shown = (pitch_valid >= pitch_ylim[0]) & (pitch_valid <= pitch_ylim[1])
+        if np.any(shown):
+            time_limits = ax.get_xlim()
+            frequency_limits = ax.get_ylim()
+            ax.plot(
+                times_valid[shown],
+                pitch_valid[shown],
+                color="#00e5ff",
+                linewidth=2.0,
+                alpha=0.98,
+                zorder=50,
+                solid_capstyle="round",
+                label=f"F0 ({pitch_method.upper()})",
+            )
+            ax.set_xlim(time_limits)
+            if spectrogram_type == "cqt":
+                ax.set_ylim(frequency_limits)
+            else:
+                ax.set_ylim(0, _spectrogram_view_top(pitch_valid[shown], max_freq))
+                ax.yaxis.set_major_locator(MaxNLocator(nbins=7, steps=[1, 2, 2.5, 5, 10]))
+                ax.yaxis.set_major_formatter(ScalarFormatter())
+            ax.legend(loc="upper right", fontsize=9)
+
+    # Earlier versions: pitch contour on a secondary axis
+    elif len(times_valid) > 0 and len(pitch_valid) > 0:
         ax2 = ax.twinx()
         ax2.set_ylim(*pitch_ylim)
         ax2.set_ylabel("F0 (Hz)", color="#37bdb4")

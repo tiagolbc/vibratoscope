@@ -1,6 +1,8 @@
-# 🎵 VibratoScope 2.2.0
+# 🎵 VibratoScope 2.2.1
 
 **VibratoScope** is an open-source Python environment for high-resolution analysis of vocal vibrato, designed for voice science, singing voice research, vocal pedagogy, and professional voice applications.
+
+Version **2.2.1** corrects the SFEEDS pitch method, which could follow a harmonic instead of the fundamental, and draws the F0 contour on the frequency axis of the spectrogram; see [`CORRECTIONS_2_2_1.md`](CORRECTIONS_2_2_1.md) and the [release notes](release/v2.2.1/RELEASE_NOTES_v2.2.1.md). Results of the other pitch methods are the same as in 2.2.0.
 
 Version **2.2.0** corrects the modules that describe vibrato beyond rate and half-extent (cycle variability, nonlinear regularity, Core FM, dynamics, modulation shape, source-filter AM/FM and the Research Profile) after an audit of 2.1.1; see [`CORRECTIONS_2_2_0.md`](CORRECTIONS_2_2_0.md) and the [release notes](release/v2.2.0/RELEASE_NOTES_v2.2.0.md). Results of 2.2.0 are not comparable with 2.1.1 for those modules, and `corefm_definition = "2.0.3"` reproduces the earlier Core FM.
 
@@ -15,7 +17,7 @@ Version **2.1.1** added an octave guard for the pYIN and REAPER trackers to 2.1.
 
 ## Current desktop version
 
-**VibratoScope 2.2.0**
+**VibratoScope 2.2.1**
 
 Main launcher:
 
@@ -68,7 +70,7 @@ Values from 2.0.x and 2.1.0 are not interchangeable for the half-extent of asymm
 
 ## Validation
 
-Eight reproducible regression suites are included:
+Nine reproducible regression suites are included:
 
 ```bash
 python tests/validation_suite.py       # 8 checks from 2.0.2
@@ -79,6 +81,7 @@ python tests/audit_2_2_corefm.py             # 21 checks
 python tests/audit_2_2_modulation_shape.py   # 15 checks
 python tests/audit_2_2_amfm_profile.py       # 20 checks
 python tests/audit_2_2_periodicity.py        # 12 checks (experimental periodicity index)
+python tests/audit_2_2_1.py                  # 8 checks for the 2.2.1 corrections
 ```
 
 `tests/test_audio_to_vibrato.py` starts from sound instead of an ideal contour: each pitch method, followed by the cycle analysis, has to recover the rate and extent of a rendered vibrato. To run everything with `pytest`, as GitHub Actions does at each push and pull request:

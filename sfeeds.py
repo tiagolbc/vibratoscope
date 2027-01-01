@@ -339,6 +339,37 @@ def run_sfeeds(
         raise e
 
 
+def measure_harmonic(audio_data, sr, times, centers_hz, half_width_cents, frame_length=0.1):
+    """
+    Frequency of the strongest peak near ``centers_hz`` at the given times.
+
+    The frame (100 ms, Gaussian) and the spectrum are those of SFEEDS. Each
+    peak is searched within ``half_width_cents`` of its centre. NaN is returned
+    when the maximum is at a limit of that interval, where there is no peak.
+    Used by the octave guard of ``pitch.py`` (2.2.1, C26).
+    """
+    if isinstance(audio_data, parselmouth.Sound):
+        sound = audio_data
+    else:
+        sound = parselmouth.Sound(audio_data, sampling_frequency=sr)
+    ratio = 2.0 ** (float(half_width_cents) / 1200.0)
+    duration = float(sound.get_total_duration())
+    result = np.full(len(times), np.nan)
+    for i, (time, center) in enumerate(zip(times, centers_hz)):
+        frame = sound.extract_part(
+            from_time=max(0.0, float(time) - 0.5 * frame_length),
+            to_time=min(duration, float(time) + 0.5 * frame_length),
+            window_shape=WindowShape.GAUSSIAN1,
+            relative_width=1.0,
+            preserve_times=True,
+        )
+        low, high = float(center) / ratio, float(center) * ratio
+        peak = call(call(frame, "To Ltas", 6.0), "Get frequency of maximum", low, high, "parabolic")
+        if np.isfinite(peak) and 1.001 * low < peak < 0.999 * high:
+            result[i] = float(peak)
+    return result
+
+
 ########################################
 # PUBLIC ENTRY POINT
 ########################################

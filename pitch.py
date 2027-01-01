@@ -6,7 +6,7 @@ import pandas as pd
 import librosa
 import parselmouth
 from scipy import fft
-from sfeeds import extract_pitch_sfeeds as extract_pitch_with_sfeeds
+from sfeeds import extract_pitch_sfeeds, measure_harmonic
 
 try:
     import pyreaper
@@ -213,7 +213,7 @@ def extract_pitch_with_praat_adaptive(
 
 
 ########################################
-# OCTAVE GUARD (VibratoScope 2.1.1, C25)
+# OCTAVE GUARD (VibratoScope 2.1.1, C25; SFEEDS since 2.2.1, C26)
 ########################################
 
 OCTAVE_GUARD_MAX_DEVIATION_CENTS = 400.0
@@ -322,7 +322,7 @@ def _octave_off_fraction(times, f0, anchor_times, anchor_f0, max_deviation_cents
     return float(np.mean(deviation > float(max_deviation_cents)))
 
 
-def _run_with_octave_guard(extract, audio_data, sr, fmin, fmax, enabled=True):
+def _run_with_octave_guard(extract, audio_data, sr, fmin, fmax, enabled=True, correct=None):
     """Run ``extract(fmin, fmax)`` and repeat it in a narrower range if needed.
 
     ``extract`` returns ``(times, f0, details)``. The first pass uses the
@@ -333,6 +333,9 @@ def _run_with_octave_guard(extract, audio_data, sr, fmin, fmax, enabled=True):
     at least half as many voiced frames as the first and fewer frames away
     from the reference. Contours that agree with the reference are returned
     unchanged from the first pass.
+
+    ``correct(first, anchor_times, anchor_f0)``, when given, supplies the second
+    contour from the first one and the search range is not changed (SFEEDS).
 
     ``info["status"]`` is ``disabled``, ``no_reference`` (too few voiced
     reference frames), ``agrees`` (first pass kept), ``corrected`` (second
@@ -369,12 +372,15 @@ def _run_with_octave_guard(extract, audio_data, sr, fmin, fmax, enabled=True):
         return first, info
 
     info["status"] = "unresolved"
-    floor, ceiling = _octave_guard_range(anchor_f0, fmin, fmax)
-    if not (floor < ceiling) or (floor <= fmin * 1.01 and ceiling >= fmax * 0.99):
-        return first, info
+    if correct is not None:
+        floor, ceiling = fmin, fmax
+    else:
+        floor, ceiling = _octave_guard_range(anchor_f0, fmin, fmax)
+        if not (floor < ceiling) or (floor <= fmin * 1.01 and ceiling >= fmax * 0.99):
+            return first, info
 
     try:
-        second = extract(floor, ceiling)
+        second = extract(floor, ceiling) if correct is None else correct(first, anchor_times, anchor_f0)
     except Exception:
         return first, info
     valid_first = int(np.sum(np.isfinite(first[1]) & (first[1] > 0)))
@@ -739,6 +745,95 @@ def extract_pitch_with_reaper(audio_data, sr, fmin=50.0, fmax=1500.0, file_path=
     if len(f0) == 0 or valid_count < max(3, int(len(f0) * 0.1)):
         raise ValueError(f"Too few valid pitch points extracted by REAPER: {valid_count}/{len(f0)}")
 
+    return times, f0
+
+
+def _sfeeds_on_one_harmonic(audio_data, sr, times, f0, anchor_times, anchor_f0):
+    """Turn an SFEEDS contour that follows harmonics into an F0 contour.
+
+    The harmonic number of each frame is the nearest integer to its frequency
+    divided by the reference contour. The most frequent number is kept. Frames
+    on another harmonic are measured again at the kept one, so the contour does
+    not change harmonic within a vibrato cycle, and the contour is divided by
+    the kept number. All harmonics have the same rate and the same extent in
+    cents, so both are measured on a strong partial, not on a fundamental that
+    can be 20 dB weaker.
+
+    Returns ``(f0, harmonic, n_measured_again)``.
+    """
+    voiced = np.flatnonzero(np.isfinite(f0) & (f0 > 0))
+    good = np.isfinite(anchor_f0) & (anchor_f0 > 0)
+    reference = 2.0 ** np.interp(times[voiced], anchor_times[good], np.log2(anchor_f0[good]))
+    values = f0[voiced]
+    number = np.maximum(1, np.rint(values / reference)).astype(int)
+
+    def half_width(n):
+        # Half the distance to the next harmonic, 200 cents at most
+        return np.minimum(200.0, 600.0 * np.log2((n + 1.0) / n))
+
+    on_harmonic = 1200.0 * np.abs(np.log2(values / (number * reference))) <= half_width(number)
+    if not np.any(on_harmonic):
+        return np.full_like(f0, np.nan), 0, 0
+    harmonic = int(np.bincount(number[on_harmonic]).argmax())
+
+    again = ~(on_harmonic & (number == harmonic))
+    values = values.copy()
+    values[again] = measure_harmonic(
+        audio_data, sr, times[voiced][again], harmonic * reference[again], float(half_width(harmonic))
+    )
+    corrected = np.full_like(f0, np.nan)
+    corrected[voiced] = values / harmonic
+    return corrected, harmonic, int(np.sum(again))
+
+
+def extract_pitch_with_sfeeds(
+    audio_data, sr, fmin=50.0, fmax=700.0, time_step=0.0033, file_path=None, octave_guard=True, **kwargs
+):
+    """
+    Extract pitch using SFEEDS (see ``sfeeds.py``).
+
+    SFEEDS starts from the strongest spectral peak between 50 Hz and ``fmax``.
+    When a formant makes a harmonic stronger than the fundamental, the tests
+    of the method do not always return to F0, and the contour can lie on the
+    second, third or sixth harmonic (2.2.1, C26).
+
+    With ``octave_guard=True`` the contour is compared with the coarse Praat
+    contour of :func:`estimate_f0_anchor`. If more than 2 % of the voiced
+    frames are more than 400 cents away, the contour is corrected by
+    :func:`_sfeeds_on_one_harmonic`. ``False`` returns the contour of the
+    method itself. The outcome is stored in ``LAST_OCTAVE_GUARD_INFO``.
+
+    The 100 ms frames of the method reduce the measured vibrato extent. The
+    octave guard does not change that.
+    """
+    if isinstance(audio_data, str):
+        audio_data = parselmouth.Sound(audio_data)
+    if isinstance(audio_data, parselmouth.Sound):
+        samples = np.mean(np.atleast_2d(audio_data.values), axis=0)
+        sample_rate = float(audio_data.sampling_frequency)
+    else:
+        samples, sample_rate = audio_data, sr
+
+    def _extract(search_fmin, search_fmax):
+        times_pass, f0_pass = extract_pitch_sfeeds(
+            audio_data, sr, fmin=search_fmin, fmax=search_fmax, time_step=time_step, file_path=None, **kwargs
+        )
+        return _as_float_array(times_pass), _as_float_array(f0_pass), {"harmonic": 1, "n_measured_again": 0}
+
+    def _correct(first, anchor_times, anchor_f0):
+        f0_corrected, harmonic, n_again = _sfeeds_on_one_harmonic(
+            audio_data, sr, first[0], first[1], anchor_times, anchor_f0
+        )
+        return first[0], f0_corrected, {"harmonic": harmonic, "n_measured_again": n_again}
+
+    (times, f0, details), guard_info = _run_with_octave_guard(
+        _extract, samples, sample_rate, fmin, fmax, enabled=bool(octave_guard), correct=_correct
+    )
+    LAST_OCTAVE_GUARD_INFO.clear()
+    LAST_OCTAVE_GUARD_INFO.update(guard_info, tracker="sfeeds", **details)
+
+    if len(f0) > 0:
+        _save_pitch_txt(file_path, "_pitch_sfeeds.txt", times, f0)
     return times, f0
 
 

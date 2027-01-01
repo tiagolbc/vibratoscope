@@ -195,7 +195,7 @@ from vibrato_advanced_options import (
     ADVANCED_CREDITS_ADDITION,
 )
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 
 UI_BG = "#09111f"
 UI_PANEL = "#0f1b2d"
@@ -3260,7 +3260,8 @@ class VibratoGUI(QMainWindow):
 
     def _zoom_spectrogram_view(self, factor=0.8):
         """
-        Zoom the current spectrogram view around the visible center.
+        Zoom the current spectrogram view around the visible center in time and
+        around the drawn F0 contour in frequency (2.2.1, C27).
 
         factor < 1.0 = zoom in
         factor > 1.0 = zoom out
@@ -3277,12 +3278,28 @@ class VibratoGUI(QMainWindow):
 
             x_center = (x0 + x1) / 2.0
             y_center = (y0 + y1) / 2.0
+            if len(self.fig.axes) == 1 and self.ax.lines:
+                # F0 is in the lower part of the view: keep it in place, so
+                # that zooming in does not move it out of the window.
+                drawn_f0 = float(np.nanmedian(np.asarray(self.ax.lines[0].get_ydata(), dtype=float)))
+                if y0 < drawn_f0 < y1:
+                    y_center = drawn_f0
 
             x_half = abs(x1 - x0) * factor / 2.0
-            y_half = abs(y1 - y0) * factor / 2.0
 
-            self.ax.set_xlim(x_center - x_half, x_center + x_half)
-            self.ax.set_ylim(y_center - y_half, y_center + y_half)
+            # 2.2.1 (C27): the view stays within the spectrogram. Zooming out
+            # from the first view extends it upwards, not below 0 Hz.
+            limits = self.ax.dataLim
+            left = max(float(limits.x0), x_center - x_half)
+            right = min(float(limits.x1), left + 2.0 * x_half)
+            left = max(float(limits.x0), right - 2.0 * x_half)
+            height = (y1 - y0) * factor
+            bottom = max(0.0, float(limits.y0), y_center - (y_center - y0) * factor)
+            top = min(float(limits.y1), bottom + height)
+            if not (left < right and bottom < top):
+                return
+            self.ax.set_xlim(left, right)
+            self.ax.set_ylim(bottom, top)
 
             # Keep the Matplotlib toolbar history usable.
             try:
@@ -4035,7 +4052,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             raise ValueError("Invalid Fmin/Fmax. Please enter valid numeric bounds.")
 
     def _octave_guard_enabled(self):
-        """VibratoScope 2.1.1 (C25): octave guard for pYIN and REAPER.
+        """Octave guard for pYIN and REAPER (2.1.1, C25) and SFEEDS (2.2.1, C26).
 
         ``f0_octave_guard=False`` in the analysis options returns the
         contour of the first pass, as before C25.
@@ -4043,9 +4060,9 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
         return bool(self.analysis_options.get("f0_octave_guard", True))
 
     def _octave_guard_field(self, key, default=np.nan):
-        """Octave-guard outcome of the last pYIN or REAPER extraction."""
+        """Octave-guard outcome of the last pYIN, REAPER or SFEEDS extraction."""
         info = getattr(__import__("pitch"), "LAST_OCTAVE_GUARD_INFO", {})
-        if self.actual_pitch_method.get() not in ("yin", "reaper"):
+        if self.actual_pitch_method.get() not in ("yin", "reaper", "sfeeds"):
             return default
         if info.get("tracker") != self.actual_pitch_method.get():
             return default
@@ -4113,7 +4130,7 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             self.actual_pitch_method.set("reaper")
             return times, np.asarray(pitch_hz, dtype=float)
         if method == "sfeeds":
-            times, pitch_hz = extract_pitch_with_sfeeds(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path)
+            times, pitch_hz = extract_pitch_with_sfeeds(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path, octave_guard=self._octave_guard_enabled())
             self.actual_pitch_method.set("sfeeds")
             return times, np.asarray(pitch_hz, dtype=float)
         times, pitch_hz = extract_pitch_with_yin(audio_data, sr, fmin=fmin, fmax=fmax, file_path=file_path, octave_guard=self._octave_guard_enabled())
@@ -8488,6 +8505,9 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             self.file_path,
             self.actual_pitch_method.get(),
             pitch_ylim=(pitch_floor, pitch_ceiling),
+            # 2.2.1 (C27): F0 on the frequency axis of the spectrogram.
+            # ``spectrogram_shared_f0_axis=False`` restores the separate axis.
+            shared_f0_axis=bool(self.analysis_options.get("spectrogram_shared_f0_axis", True)),
         )
 
         self._style_spectrogram_after_plot()
@@ -9695,6 +9715,8 @@ This software is released as an independent implementation by Dr. Tiago Lima Bic
             "F0_OctaveGuard_OffFraction_Final": float(self._octave_guard_field("off_fraction_final")),
             "F0_OctaveGuard_SearchFloor_Hz": float(self._octave_guard_field("search_floor_hz")),
             "F0_OctaveGuard_SearchCeiling_Hz": float(self._octave_guard_field("search_ceiling_hz")),
+            # Harmonic on which SFEEDS was measured (1 = the fundamental)
+            "F0_OctaveGuard_SFEEDS_Harmonic": float(self._octave_guard_field("harmonic")),
             "ExtentMode": analysis_options["extent_mode"].upper(),
             "ExtentSource": analysis_options["extent_source"],
             "ResampleMethod": analysis_options["resample_method"],
