@@ -1,0 +1,25 @@
+# Runs every numerical check in tests/ at each push and pull request.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install -r tests/requirements.txt
+      # One check opens the options dialog, which needs PySide6 and a display.
+      # It still runs on Windows, in the build workflow.
+      - run: >
+          python -m pytest
+          --deselect tests/validation_audit_2_1.py::test_options_dialog_keeps_enabled_modules
